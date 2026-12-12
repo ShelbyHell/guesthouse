@@ -9,7 +9,7 @@ use crate::app::{App, Entry};
 use guesthouse_app_core::auto_snapshot::NOT_FOR_THROWAWAY;
 use guesthouse_app_core::extra_disks::{can_have_extra_disks, can_mount_iso};
 use guesthouse_app_core::guest_driver_store::BEHIND;
-use guesthouse_app_core::machine::{Kind, MAX_DRIVES, Machine};
+use guesthouse_app_core::machine::{Kind, Machine};
 use guesthouse_ui::areas::storage::{
     AutoSnapshotVm, CopiesVm, DiscVm, DiskVm, DrivePartitionVm, DriveRowVm, DrivesVm, EachStartVm,
     ExtraDiskVm, ExtraDisksVm, SnapshotRowVm, SnapshotsVm, StorageArea,
@@ -21,7 +21,6 @@ const DISKS_SHORT: &str =
     "Extra qcow2 disks for this machine. Snapshots and Throwaway keep to the main disk.";
 const DISKS_OFF_ONLY: &str = "Shut the VM down to change virtual disks.";
 const DISKS_INSTALLING: &str = "Virtual disks can be added once the install finishes.";
-const AT_MOST: &str = "A machine can have 3 drives at most.";
 const DRIVES_SHORT: &str = "Disks or their partitions, for the guest alone";
 const DRIVES_INSTALLING: &str = "Drives can be added once Windows is installed.";
 const DRIVES_NEXT_START: &str = "Changes apply the next time the VM starts.";
@@ -108,7 +107,7 @@ fn disc(machine: &Machine, off: bool) -> DiscVm {
 }
 
 fn full(machine: &Machine) -> bool {
-    machine.drives.len() + machine.extra_disks.len() >= MAX_DRIVES
+    machine.drives.len() + machine.extra_disks.len() >= machine.max_drives()
 }
 
 fn drives(entry: &Entry, read: Option<&Read>, unstarted: bool) -> DrivesVm {
@@ -152,7 +151,8 @@ fn drives(entry: &Entry, read: Option<&Read>, unstarted: bool) -> DrivesVm {
         note: note.to_owned(),
         drives: rows,
         can_add: !full(machine) && !locked,
-        why_not: (full(machine) && !locked).then(|| AT_MOST.to_owned()),
+        why_not: (full(machine) && !locked)
+            .then(|| format!("A machine can have {} drives at most.", machine.max_drives())),
     }
 }
 
@@ -190,7 +190,8 @@ fn extra_disks(machine: &Machine, read: Option<&Read>, off: bool) -> ExtraDisksV
         note: note.to_owned(),
         disks,
         can_add: editable && !full(machine),
-        why_not: (editable && full(machine)).then(|| AT_MOST.to_owned()),
+        why_not: (editable && full(machine))
+            .then(|| format!("A machine can have {} drives at most.", machine.max_drives())),
     }
 }
 

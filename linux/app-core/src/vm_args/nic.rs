@@ -225,7 +225,13 @@ impl VmPlan {
 
     /// The network card: an e1000e, or for macOS, which has no driver for one, a virtio card.
     fn nic_card(&self) -> &'static str {
-        if self.macos_boot().is_some() { MACOS_CARD } else { CARD }
+        if self.legacy_windows_boot().is_some() {
+            "rtl8139"
+        } else if self.macos_boot().is_some() {
+            MACOS_CARD
+        } else {
+            CARD
+        }
     }
 
     /// The machine's own address as the word for a card, or nothing for a machine that has none yet,
@@ -312,11 +318,12 @@ impl VmPlan {
         if !wanted {
             return Vec::new();
         }
+        let bus = if self.legacy_windows_boot().is_some() { "pci.0" } else { "pcie.0" };
         words(&[
             "-netdev",
             &format!("user,id=link,restrict=on,{}", self.private_link()),
             "-device",
-            &format!("{},netdev=link,mac={CONTROL_MAC},bus=pcie.0,addr=0x1e", self.nic_card()),
+            &format!("{},netdev=link,mac={CONTROL_MAC},bus={bus},addr=0x1e", self.nic_card()),
         ])
     }
 }

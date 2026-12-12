@@ -444,6 +444,7 @@ fn install_setup(scratch: &Scratch) -> (Context, Machine) {
         iso,
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,

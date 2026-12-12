@@ -8,7 +8,7 @@ use super::{follow_up, run_task};
 use crate::android_setup::{ANDROID_SIZES, NewAndroid, create_android};
 use crate::card_choice::{choice_at, default_choice, windows_card_choices};
 use crate::context::Context;
-use crate::defaults::{NO_GPU, account_name, sizes_for_disc};
+use crate::defaults::{LEGACY_WINDOWS_NOTE, NO_GPU, account_name, sizes_for_disc};
 use crate::failure::{Failure, Result};
 use crate::gpu_maker::GpuMaker;
 use crate::gpu_support::{kind_offered, plain_reason, read_disc, ubuntu_note};
@@ -67,6 +67,9 @@ fn disc_offered(context: &Context, path: &str, wanted: Option<&str>, out: &mut d
     let verdict = match kind {
         Kind::Windows => format!("{}: {}.", found.title, kind_text(kind)),
         Kind::Linux => format!("{}: {} {}", found.title, kind_text(kind), ubuntu_note(context)),
+        Kind::Plain if found.legacy_windows.is_some() => {
+            format!("{}: {}. {LEGACY_WINDOWS_NOTE} {NO_GPU}", found.title, kind_text(kind))
+        }
         Kind::Plain => {
             format!("{}: {}. You install it by hand. {NO_GPU} {reason}", found.title, kind_text(kind))
         }
@@ -340,6 +343,7 @@ pub(super) fn new_machine(
         iso: iso.to_owned(),
         kind,
         windows_disc: disc.windows_disc,
+        legacy_windows: disc.legacy_windows,
         cores: number("--cores", options.cores, usual.cores)?,
         ram_gib: number("--ram", options.ram, usual.ram_gib)?,
         disk_gib: number("--disk", options.disk, usual.disk_gib)?,

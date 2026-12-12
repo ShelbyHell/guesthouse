@@ -33,6 +33,7 @@ fn new_plain(scratch: &Scratch, name: &str, disk_place: &str) -> NewMachine {
         iso: scratch.write("linux.iso", "disc").display().to_string(),
         kind: Kind::Plain,
         windows_disc: true,
+        legacy_windows: None,
         cores: 1,
         ram_gib: 1,
         disk_gib: 1,
@@ -100,6 +101,22 @@ fn a_copy_keeps_what_the_guest_relies_on_and_gets_its_own_identity() {
     assert!(holds(&source.disk, 0x11), "the copy's disk is its own");
     assert!(!staging_root(&context).exists());
     assert_eq!(load_all(&context).0.len(), 2);
+}
+
+#[test]
+fn a_copy_of_older_windows_keeps_bios_and_its_compatibility_profile() {
+    let scratch = Scratch::new();
+    let context = scratch_context(&scratch);
+    let new = NewMachine {
+        legacy_windows: Some(crate::machine::LegacyWindows::Xp),
+        ..new_plain(&scratch, "XP", "")
+    };
+    let source = create(&context, &new).unwrap();
+    fill(&source.disk, 0x11);
+    let copy = copy_called(&context, &source, "XP Copy").unwrap();
+    assert!(copy.vars.is_empty() && !copy.tpm && copy.problems(0).is_empty());
+    assert_eq!(copy.legacy_windows, source.legacy_windows);
+    assert!(holds(&copy.disk, 0x11));
 }
 
 #[test]

@@ -339,6 +339,7 @@ mod apps_page_tests;
 mod copies_tests;
 mod idle_tests;
 mod launcher_tests;
+mod legacy_windows_tests;
 mod making_tests;
 mod modes_tests;
 mod open_tests;

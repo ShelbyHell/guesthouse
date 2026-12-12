@@ -17,6 +17,7 @@ fn plain(scratch: &Scratch, name: &str, iso: Option<&str>) -> NewMachine {
         iso,
         kind: Kind::Plain,
         windows_disc: false,
+        legacy_windows: None,
         cores: 1,
         ram_gib: 1,
         disk_gib: 2,
@@ -54,6 +55,7 @@ fn a_chosen_account_is_kept_for_the_install_and_a_bad_one_refused() {
         iso,
         kind: Kind::Linux,
         windows_disc: false,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 2,
         disk_gib: 20,
@@ -130,6 +132,47 @@ fn a_plain_machine_from_a_windows_disc_gets_a_tpm_and_secure_boot() {
 }
 
 #[test]
+fn older_windows_can_be_created_without_ovmf_or_a_gpu_driver_and_keeps_its_profile() {
+    use crate::machine::{Drive, ExtraDisk, LegacyWindows};
+    let scratch = Scratch::new();
+    let mut context = scratch_context(&scratch);
+    context.paths.firmware.vars = scratch.path("no-ovmf");
+    context.paths.firmware.vars_secure = scratch.path("no-secure-ovmf");
+    for profile in [LegacyWindows::Xp, LegacyWindows::Seven] {
+        let new = NewMachine {
+            legacy_windows: Some(profile),
+            windows_disc: true,
+            ..plain(&scratch, profile.name(), None)
+        };
+        let mut made = create(&context, &new).unwrap();
+        assert!(made.vars.is_empty() && !made.tpm && !made.nvme && !made.installing && !made.has_gpu());
+        assert_eq!(made.kind_name(), profile.name());
+        assert!(made.problems(0).is_empty());
+        eject(&context, &mut made).unwrap();
+        let saved = load(&context, &made.id).unwrap();
+        assert!(saved.iso.is_empty());
+        assert_eq!(saved.legacy_windows, Some(profile));
+        assert_eq!(saved, made);
+        let mut incompatible = saved.clone();
+        incompatible.nvme = true;
+        assert!(incompatible.problems(0).iter().any(|text| text.contains("BIOS and IDE")));
+        incompatible = saved.clone();
+        incompatible.vars = "/firmware.fd".into();
+        assert!(incompatible.problems(0).iter().any(|text| text.contains("BIOS and IDE")));
+        incompatible = saved.clone();
+        incompatible.kind = Kind::Windows;
+        assert!(incompatible.problems(0).iter().any(|text| text.contains("installed by hand")));
+        made.drives = vec![Drive::new("usb-First")];
+        made.extra_disks = vec![ExtraDisk { path: "/second.qcow2".into() }];
+        assert!(made.problems(0).is_empty());
+        let error = crate::extra_disks::add_virtual_disk(&context, &mut made, 1, None).unwrap_err();
+        assert!(error.0.contains("2 drives at most"));
+        made.drives.push(Drive::new("usb-Third"));
+        assert!(made.problems(0).iter().any(|text| text.contains("2 drives at most")));
+    }
+}
+
+#[test]
 fn a_plain_machine_gets_a_folder_disk_and_firmware() {
     let scratch = Scratch::new();
     let context = scratch_context(&scratch);
@@ -157,6 +200,7 @@ fn an_install_that_wouldnt_fit_offers_a_number_that_would() {
         iso,
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 8,
         ram_gib: 16,
         disk_gib: 80,
@@ -182,6 +226,7 @@ fn with_no_firmware_it_says_what_to_install() {
         iso,
         kind: Kind::Plain,
         windows_disc: false,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 2,
         disk_gib: 4,
@@ -208,6 +253,7 @@ fn a_new_windows_machine_installs_with_a_tpm_on_nvme() {
         iso,
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,
@@ -248,6 +294,7 @@ fn ubuntu_installs_with_no_firmware_file_and_no_windows_driver() {
         iso,
         kind: Kind::Linux,
         windows_disc: false,
+        legacy_windows: None,
         cores: 8,
         ram_gib: 8,
         disk_gib: 2,
@@ -275,6 +322,7 @@ fn windows_needs_the_drivers_files() {
         iso,
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,
@@ -304,6 +352,7 @@ fn a_windows_machine_made_on_the_second_nvidia_card_keeps_it_and_its_memory() {
         iso,
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,
@@ -566,6 +615,7 @@ fn a_cap_a_recipe_asks_is_held_to_the_cards_limit() {
     let new = NewMachine {
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,
@@ -589,6 +639,7 @@ fn only_windows_is_made_lean_and_the_machine_keeps_the_choice() {
     let new = NewMachine {
         kind: Kind::Windows,
         windows_disc: true,
+        legacy_windows: None,
         cores: 2,
         ram_gib: 4,
         disk_gib: 64,

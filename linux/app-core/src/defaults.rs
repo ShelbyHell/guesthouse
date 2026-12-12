@@ -1,7 +1,7 @@
 //! What a new machine starts as, for the app's dialog and the command line alike.
 
 use crate::account::default_user;
-use crate::iso::Iso;
+use crate::iso::{Iso, LegacyWindows};
 use crate::machine::Kind;
 use std::path::Path;
 
@@ -20,6 +20,10 @@ const PLAIN_SIZES: Sizes = Sizes { cores: 4, ram: 4, disk: 32 };
 const UBUNTU_SIZES: Sizes = Sizes { cores: 8, ram: 8, disk: 80 };
 /// What Microsoft asks for Windows 11, for a Windows disc that's installed by hand.
 const PLAIN_WINDOWS_SIZES: Sizes = Sizes { cores: 4, ram: 4, disk: 64 };
+const XP_SIZES: Sizes = Sizes { cores: 1, ram: 1, disk: 16 };
+const SEVEN_SIZES: Sizes = Sizes { cores: 2, ram: 2, disk: 40 };
+
+pub const LEGACY_WINDOWS_NOTE: &str = "You install it by hand from its disc. Uses BIOS and compatible IDE and USB devices. Guesthouse Tools are not installed.";
 
 pub fn sizes_for(kind: Kind) -> Sizes {
     match kind {
@@ -32,7 +36,16 @@ pub fn sizes_for(kind: Kind) -> Sizes {
 /// Sizes for what this disc makes here. A Windows disc that's only a plain VM still has to pass
 /// Windows' own setup.
 pub fn sizes_for_disc(iso: &Iso) -> Sizes {
+    match iso.legacy_windows {
+        Some(LegacyWindows::Xp) => return XP_SIZES,
+        Some(LegacyWindows::Seven) => return SEVEN_SIZES,
+        None => (),
+    }
     if iso.kind == Kind::Plain && iso.windows_disc { PLAIN_WINDOWS_SIZES } else { sizes_for(iso.kind) }
+}
+
+pub fn suggested_disc_name(iso: &Iso, path: &str) -> String {
+    iso.legacy_windows.map_or_else(|| suggested_name(iso.kind, path), |windows| windows.name().to_owned())
 }
 
 pub fn suggested_name(kind: Kind, path: &str) -> String {
@@ -65,8 +78,13 @@ mod tests {
 
     #[test]
     fn a_windows_disc_installed_by_hand_gets_the_disk_windows_asks_for() {
-        let disc =
-            |kind, windows_disc| Iso { kind, title: String::new(), edition: String::new(), windows_disc };
+        let disc = |kind, windows_disc| Iso {
+            kind,
+            title: String::new(),
+            edition: String::new(),
+            windows_disc,
+            legacy_windows: None,
+        };
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, true)).disk, 64);
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, false)).disk, PLAIN_SIZES.disk);
         assert_eq!(sizes_for_disc(&disc(Kind::Windows, true)).disk, WINDOWS_SIZES.disk);

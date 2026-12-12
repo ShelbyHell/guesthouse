@@ -14,4 +14,5 @@ pub mod screen_bar;
 pub mod text;
 pub mod theme;
 pub mod window_state;
+pub mod windows_guest;
 pub mod words;

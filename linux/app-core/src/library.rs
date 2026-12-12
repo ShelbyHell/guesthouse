@@ -86,9 +86,10 @@ pub struct NewMachine {
     pub name: String,
     pub iso: String,
     pub kind: Kind,
-    /// Whether the disc is Windows, which a plain VM can be made from too. It gets a TPM and Secure
-    /// Boot then, as Windows 11's setup asks for both.
+    /// Whether the disc is Windows, which a plain VM can be made from too. Unless an older Windows
+    /// profile is chosen, it gets the TPM and Secure Boot Windows 11's setup asks for.
     pub windows_disc: bool,
+    pub legacy_windows: Option<crate::machine::LegacyWindows>,
     pub cores: u32,
     pub ram_gib: u32,
     pub disk_gib: u32,
@@ -238,9 +239,12 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
     let firmware = folder.join(FIRMWARE_FILE);
     let windows = new.kind == Kind::Windows;
     let installs = windows || new.kind == Kind::Linux;
-    // Ubuntu's firmware is in QEMU, so it has no settings file.
-    let firmware =
-        if new.kind == Kind::Linux { String::new() } else { firmware.to_string_lossy().into_owned() };
+    // SeaBIOS keeps no settings file, unlike OVMF.
+    let firmware = if new.kind == Kind::Linux || new.legacy_windows.is_some() {
+        String::new()
+    } else {
+        firmware.to_string_lossy().into_owned()
+    };
     let amd_gpu = new.amd_gpu.clone().unwrap_or_else(|| crate::linux::amd::default_linux_gpu(context));
     Machine {
         refresh_hz: new
@@ -250,9 +254,10 @@ fn planned(context: &Context, new: &NewMachine) -> Machine {
         cores: new.cores,
         ram_gib: new.ram_gib,
         kind: new.kind,
+        legacy_windows: new.legacy_windows,
         iso: new.iso.clone(),
         installing: installs,
-        tpm: windows || new.windows_disc,
+        tpm: (windows || new.windows_disc) && new.legacy_windows.is_none(),
         // The install's own Windows has NVMe's driver. What a plain machine boots may not.
         nvme: windows,
         mac: unused_mac(context),

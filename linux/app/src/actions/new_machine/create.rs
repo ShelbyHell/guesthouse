@@ -119,6 +119,7 @@ pub fn make(app: &mut App) {
                 iso: path,
                 kind,
                 windows_disc: plan.iso.windows_disc,
+                legacy_windows: plan.iso.legacy_windows,
                 cores,
                 ram_gib,
                 disk_gib,

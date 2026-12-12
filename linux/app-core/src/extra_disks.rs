@@ -1,7 +1,7 @@
-//! Extra virtual disks (`qcow2`) and mounting an ISO on machines that have an AHCI controller.
+//! Extra virtual disks (`qcow2`) and mounting an ISO on machines with an IDE or AHCI controller.
 //!
-//! Host drives and extra virtual disks share the free ports on the machine's SATA/AHCI controller
-//! (`MAX_DRIVES`). Snapshots and Throwaway apply to the main disk only.
+//! Host drives and extra virtual disks share the controller's free places. Snapshots and Throwaway
+//! apply to the main disk only.
 
 use crate::context::Context;
 use crate::disk_image::backing::checked_chain;
@@ -9,7 +9,7 @@ use crate::disk_image::{disk_info, disk_size_gib};
 use crate::duplicate::{disk_in_use, disk_is_free};
 use crate::failure::{Failure, Result};
 use crate::library::{MAX_DISK_GIB, MIN_PLAIN_DISK_GIB};
-use crate::machine::{ExtraDisk, Kind, MAX_DRIVES, Machine};
+use crate::machine::{ExtraDisk, Kind, Machine};
 use crate::network_settings::other_machines;
 use crate::tasks::{State, status};
 use std::fs;
@@ -18,7 +18,7 @@ use std::process::Command;
 
 const SHUT_DOWN_FIRST: &str = "Shut the VM down first.";
 
-/// Whether a machine's QEMU has an AHCI/SATA controller and drivers for extra virtual disks.
+/// Whether a machine's QEMU has a controller and drivers for extra virtual disks.
 pub fn can_have_extra_disks(machine: &Machine) -> bool {
     machine.kind != Kind::Linux && !machine.android()
 }
@@ -64,8 +64,9 @@ fn ensure_slot_available(machine: &Machine) -> Result<()> {
     if !can_have_extra_disks(machine) {
         return Err(Failure::new("Virtual disks are not supported on this kind of machine."));
     }
-    if machine.drives.len() + machine.extra_disks.len() >= MAX_DRIVES {
-        return Err(Failure(format!("A machine can have {MAX_DRIVES} drives at most.")));
+    let most = machine.max_drives();
+    if machine.drives.len() + machine.extra_disks.len() >= most {
+        return Err(Failure(format!("A machine can have {most} drives at most.")));
     }
     Ok(())
 }

@@ -6,7 +6,7 @@ use guesthouse_app_core::actions::android_card_of;
 use guesthouse_app_core::android_setup::{ANDROID_SIZES, ANDROID_TITLE, MIN_ANDROID_DATA_GIB};
 use guesthouse_app_core::card_choice::{CardChoice, default_choice, windows_card_choices};
 use guesthouse_app_core::context::Context;
-use guesthouse_app_core::defaults::{NO_GPU, sizes_for_disc, suggested_name};
+use guesthouse_app_core::defaults::{LEGACY_WINDOWS_NOTE, NO_GPU, sizes_for_disc, suggested_disc_name};
 use guesthouse_app_core::display::DriverPackage;
 use guesthouse_app_core::downloads::{android_image_here, ubuntu_disc_here};
 use guesthouse_app_core::gpu_maker::GpuMaker;
@@ -133,7 +133,7 @@ pub fn plan(context: &Context, source: &Source, card: Option<&CardChoice>) -> Re
                 disk_note: DISK_NOTE,
                 unread: listing.problems.len(),
                 recipes: listing.entries,
-                suggested: suggested_name(iso.kind, path),
+                suggested: suggested_disc_name(&iso, path),
                 iso,
             })
         }
@@ -175,7 +175,13 @@ fn plain_plan(
 ) -> Plan {
     let listing = list_for(context, Kind::Plain);
     Plan {
-        iso: Iso { kind: Kind::Plain, title: title.to_owned(), edition: String::new(), windows_disc: false },
+        iso: Iso {
+            kind: Kind::Plain,
+            title: title.to_owned(),
+            edition: String::new(),
+            windows_disc: false,
+            legacy_windows: None,
+        },
         described: Described { title: title.to_owned(), text, ..Described::default() },
         cores: sizes.cores.min(physical_cores(&context.cpus)),
         cores_least: 1,
@@ -192,6 +198,13 @@ fn plain_plan(
 /// `reason` says why this disc is only a plain VM here, if it is.
 pub fn describe(context: &Context, iso: &Iso, reason: &str, card: Option<&CardChoice>) -> Described {
     let windows = iso.kind == Kind::Windows;
+    if iso.legacy_windows.is_some() {
+        return Described {
+            title: iso.title.clone(),
+            text: format!("{LEGACY_WINDOWS_NOTE} {NO_GPU}"),
+            ..Described::default()
+        };
+    }
     if iso.kind == Kind::Linux {
         return Described {
             title: iso.title.clone(),

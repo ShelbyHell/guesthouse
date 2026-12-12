@@ -32,6 +32,7 @@ fn throwaway(context: &Context, scratch: &Scratch) -> Machine {
         iso,
         kind: Kind::Plain,
         windows_disc: false,
+        legacy_windows: None,
         cores: 1,
         ram_gib: 1,
         disk_gib: 1,

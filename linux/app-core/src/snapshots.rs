@@ -138,7 +138,13 @@ pub(crate) fn make_snapshot(task: &mut Task, name: &str, automatic: bool) -> Res
     task.step(&format!("Taking the snapshot {name}"));
     let tag = format!("{SNAPSHOT_TAG}{}", random_hex::<TAG_RANDOM_BYTES>());
     fs::create_dir_all(snapshots_folder(context, &machine))?;
-    fs::copy(&machine.vars, snapshot_file(context, &machine, &tag, ".fd"))?;
+    let firmware = snapshot_file(context, &machine, &tag, ".fd");
+    if machine.vars.is_empty() {
+        // The completion marker is still needed for a BIOS guest, which has no firmware file.
+        fs::write(firmware, [])?;
+    } else {
+        fs::copy(&machine.vars, firmware)?;
+    }
     let tpm = machine.tpm_folder(context);
     if tpm.is_dir() {
         copy_tree(&tpm, &snapshot_file(context, &machine, &tag, ".tpm"))?;
@@ -173,21 +179,27 @@ pub fn go_back(task: &mut Task, tag: &str) -> Result<()> {
     let (context, machine) = (task.context, task.machine.clone());
     let snapshot = find_snapshot(context, &machine, tag)?;
     task.step(&format!("Going back to {}", snapshot.name));
-    let new = with_suffix(Path::new(&machine.vars), ".new");
+    let new = (!machine.vars.is_empty()).then(|| with_suffix(Path::new(&machine.vars), ".new"));
     let tpm = machine.tpm_folder(context);
     let new_tpm = with_suffix(&tpm, ".new");
     let saved_tpm = snapshot_file(context, &machine, tag, ".tpm");
-    fs::copy(snapshot_file(context, &machine, tag, ".fd"), &new)?;
+    if let Some(new) = &new {
+        fs::copy(snapshot_file(context, &machine, tag, ".fd"), new)?;
+    }
     let _ = fs::remove_dir_all(&new_tpm);
     if saved_tpm.is_dir() {
         copy_tree(&saved_tpm, &new_tpm)?;
     }
     if let Err(failure) = change_snapshots(context, &machine, &["-a", tag]) {
-        fs::remove_file(&new)?;
+        if let Some(new) = &new {
+            fs::remove_file(new)?;
+        }
         let _ = fs::remove_dir_all(&new_tpm);
         return Err(failure);
     }
-    fs::rename(&new, &machine.vars)?;
+    if let Some(new) = &new {
+        fs::rename(new, &machine.vars)?;
+    }
     if new_tpm.is_dir() {
         // The old TPM is put aside, not removed, until the new one is in its place, so no moment
         // leaves the machine with none: see [`finish_tpm_swap`].
@@ -323,6 +335,7 @@ mod tests {
             iso,
             kind: Kind::Plain,
             windows_disc: false,
+            legacy_windows: None,
             cores: 1,
             ram_gib: 1,
             disk_gib: 1,
@@ -386,6 +399,31 @@ mod tests {
         assert!(go_back(&mut task, &second.tag).unwrap_err().0.contains("gone"));
         assert!(delete_snapshot(&mut task, &second.tag).unwrap_err().0.contains("gone"));
         assert!(Command::new("qemu-img").args(["check", "-q", &machine.disk]).status().unwrap().success());
+    }
+
+    #[test]
+    fn a_bios_guest_can_take_restore_and_delete_a_snapshot_without_firmware_settings() {
+        let scratch = Scratch::new();
+        let context = scratch_context(&scratch);
+        let mut machine = make(&context, &scratch);
+        machine.vars.clear();
+        machine.legacy_windows = Some(crate::machine::LegacyWindows::Xp);
+        machine.save(&context).unwrap();
+        let host = RecordingHost::default();
+        let mut task = Task::new(&context, &host, "take_snapshot", machine.clone());
+        fill(&machine.disk, 0x11);
+        take_snapshot(&mut task, "Installed XP").unwrap();
+        let snapshot = list_snapshots(&context, &machine).remove(0);
+        let marker = snapshot_file(&context, &machine, &snapshot.tag, ".fd");
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        fill(&machine.disk, 0x22);
+        assert!(holds(&machine.disk, 0x22));
+        go_back(&mut task, &snapshot.tag).unwrap();
+        assert!(holds(&machine.disk, 0x11));
+        assert!(task.machine.vars.is_empty());
+        assert_eq!(task.machine.legacy_windows, machine.legacy_windows);
+        delete_snapshot(&mut task, &snapshot.tag).unwrap();
+        assert!(list_snapshots(&context, &machine).is_empty() && !marker.exists());
     }
 
     #[test]

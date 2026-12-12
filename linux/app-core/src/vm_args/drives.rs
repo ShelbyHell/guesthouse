@@ -76,6 +76,14 @@ fn supports_extra_drives(machine: &Machine, boot: &Boot) -> bool {
 }
 
 impl VmPlan {
+    fn extra_drive_device(&self, at: usize, node: &str, controller: &str, first_port: usize) -> String {
+        if self.legacy_windows_boot().is_some() {
+            format!("ide-hd,bus=ide.{at},unit=1,drive={node}")
+        } else {
+            format!("ide-hd,bus={controller}.{},drive={node}", first_port + at)
+        }
+    }
+
     /// The drives this start gives the guest. Not during an install, so Windows setup can't offer a
     /// drive of the host's as a place to put Windows. Ubuntu's machine line has no controller for them.
     pub(super) fn drives_for(machine: &Machine, boot: &Boot) -> Vec<Drive> {
@@ -129,7 +137,7 @@ impl VmPlan {
         let before = usize::from(self.system_drive.is_some());
         for (at, drive) in self.drives.iter().enumerate() {
             let number = at + 1;
-            let device = format!("ide-hd,bus={controller}.{},drive=drive{number}", first_port + at);
+            let device = self.extra_drive_device(at, &format!("drive{number}"), controller, first_port);
             arguments.extend(self.drive_node(&format!("drive{number}"), drive, before + at, false));
             arguments.extend(words(&["-device", &device]));
         }
@@ -137,9 +145,8 @@ impl VmPlan {
         for (at, disk) in self.extra_disks.iter().enumerate() {
             let number = at + 1;
             let node_name = format!("extra{number}");
-            let port = first_port + self.drives.len() + at;
             let node = disk_node(&node_name, &disk.path, &[], options);
-            let device = format!("ide-hd,bus={controller}.{port},drive={node_name}");
+            let device = self.extra_drive_device(self.drives.len() + at, &node_name, controller, first_port);
             arguments.extend(words(&["-blockdev", &node, "-device", &device]));
         }
         arguments

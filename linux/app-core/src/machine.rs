@@ -15,6 +15,8 @@ mod drive;
 
 pub use drive::Drive;
 use drive::NOT_A_DRIVE_NAME;
+pub use guesthouse_basics::windows_guest::LegacyWindows;
+mod legacy_windows;
 
 /// The sizes offered, which the display driver has.
 pub const SCREENS: [&str; 3] = ["1920x1080", "2560x1440", "3840x2160"];
@@ -149,6 +151,9 @@ pub struct Machine {
     pub vcache_pin: bool,
     #[serde(default)]
     pub kind: Kind,
+    /// BIOS and older devices for XP or Windows 7, independent of the disc in the tray.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_windows: Option<LegacyWindows>,
     /// What is in the drive of a plain machine.
     #[serde(default)]
     pub iso: String,
@@ -374,6 +379,7 @@ impl Machine {
             hdr: false,
             vcache_pin: false,
             kind: Kind::Windows,
+            legacy_windows: None,
             iso: String::new(),
             installing: false,
             clipboard: false,
@@ -617,6 +623,8 @@ impl Machine {
             "Android"
         } else if self.macos() {
             "macOS"
+        } else if let Some(windows) = self.legacy_windows {
+            windows.name()
         } else {
             self.kind.name()
         }
@@ -624,7 +632,7 @@ impl Machine {
 
     /// The summary, with what's known of the screen.
     pub fn summary_showing(&self, screen: &str) -> String {
-        let (kind, cores, ram) = (self.kind.name(), self.cores, self.ram_gib);
+        let (kind, cores, ram) = (self.kind_name(), self.cores, self.ram_gib);
         let summary = match self.kind {
             Kind::Plain if self.macos() => {
                 format!("macOS, {cores} cores, {ram} GiB, {}, GPU preview", self.screen)
@@ -673,6 +681,7 @@ impl Machine {
         }
         found.extend(self.network_problems());
         found.extend(self.drive_problems());
+        found.extend(self.legacy_windows_problems());
         if self.vram_gib > max_vram_gib {
             found.push(format!("The video memory cap must be a whole number up to {max_vram_gib} GiB."));
         }
@@ -689,8 +698,9 @@ impl Machine {
         if (self.kind == Kind::Linux || self.android()) && !self.extra_disks.is_empty() {
             found.push("Extra virtual disks are for Windows, plain, and macOS machines.".to_owned());
         }
-        if self.drives.len() + self.extra_disks.len() > MAX_DRIVES {
-            found.push(format!("A machine can have {MAX_DRIVES} drives at most."));
+        let most = self.max_drives();
+        if self.drives.len() + self.extra_disks.len() > most {
+            found.push(format!("A machine can have {most} drives at most."));
         }
         for (at, drive) in self.drives.iter().enumerate() {
             found.extend(drive.partition_problems());

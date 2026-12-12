@@ -119,6 +119,25 @@ fn a_machine_exported_on_one_pc_is_whole_on_another() {
 }
 
 #[test]
+fn exporting_and_importing_older_windows_preserves_bios_hardware() {
+    let (here, there) = (Scratch::new(), Scratch::new());
+    let (from, to) = (roomy_pc(&here), roomy_pc(&there));
+    let mut machine = exportable(&here, &from);
+    machine.vars.clear();
+    machine.tpm = false;
+    machine.legacy_windows = Some(crate::machine::LegacyWindows::Seven);
+    machine.save(&from).unwrap();
+    let file = here.path("windows-7.guesthouse");
+    exported(&from, &machine, &file).unwrap();
+    let copy = imported(&to, &file, Some("Windows 7")).unwrap().machine;
+    assert!(copy.vars.is_empty() && !copy.tpm && copy.iso.is_empty());
+    assert_eq!(copy.legacy_windows, machine.legacy_windows);
+    assert_eq!(load(&to, &copy.id).unwrap(), copy);
+    assert!(copy.problems(0).is_empty());
+    assert!(holds(&copy.disk, 7));
+}
+
+#[test]
 fn settings_that_name_this_pc_are_never_taken_from_an_export() {
     let scratch = Scratch::new();
     let context = roomy_pc(&scratch);

@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 const HUB_CLASS: &str = "09";
 const QEMU_USB_TYPE: &str = "child<usb-host>";
-const QEMU_USB_BUS: &str = "xhci.0";
 /// How QEMU opens a file it was handed, from the set it was put in.
 const HANDED_FILE: &str = "/dev/fdset/";
 /// A set of its own for each device, by bus and address, so two at once don't meet.
@@ -149,11 +148,12 @@ pub fn attach_usb(context: &Context, machine: &Machine, device: &UsbDevice) -> R
         return Err(Failure(format!("This user cannot open {}.", device.name)));
     };
     let set = device.file_set();
+    let bus = if machine.legacy_windows.is_some() { "usb-bus.0" } else { "xhci.0" };
     let commands = [
         Command::new("add-fd", json!({"fdset-id": set})),
         Command::new(
             "device_add",
-            json!({"driver": "usb-host", "id": device.qemu_id(), "bus": QEMU_USB_BUS,
+            json!({"driver": "usb-host", "id": device.qemu_id(), "bus": bus,
                    "hostdevice": format!("{HANDED_FILE}{set}"),
                    "hostbus": device.bus, "hostaddr": device.address}),
         ),
@@ -305,8 +305,16 @@ mod tests {
         assert_eq!(names, ["add-fd", "device_add", "remove-fd"], "the device goes to QEMU open");
         assert_eq!(monitor.asked()[0], Command::new("add-fd", json!({"fdset-id": 2009})));
         assert_eq!(monitor.asked()[1], Command::new("device_add", expected));
+        let legacy = Machine {
+            legacy_windows: Some(crate::machine::LegacyWindows::Xp),
+            kind: crate::machine::Kind::Plain,
+            vars: String::new(),
+            ..machine.clone()
+        };
         detach_usb(&context, &machine, &device).unwrap();
         assert_eq!(monitor.asked()[3], Command::new("device_del", json!({"id": "usb-2-9"})));
+        attach_usb(&context, &legacy, &device).unwrap();
+        assert_eq!(monitor.asked()[5].arguments["bus"], "usb-bus.0");
         monitor.set_answer(Some(json!({"error": {"desc": "no such device"}})));
         assert!(attach_usb(&context, &machine, &device).unwrap_err().0.contains("no such device"));
         assert!(detach_usb(&context, &machine, &device).unwrap_err().0.contains("Could not detach"));

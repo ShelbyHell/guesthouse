@@ -65,7 +65,7 @@ fn new_machine_starts_with_the_kinds_and_reads_the_pc_on_a_job() {
     let model = act(&mut app, nm(NewMachineAction::Pick(0)));
     let details = dialog(&model).details.as_ref().unwrap();
     assert_eq!(details.verdict_title, "Windows");
-    assert!(details.verdict_text.starts_with("Choose a Windows 10 or 11 disc."));
+    assert!(details.verdict_text.starts_with("Choose a Windows XP, 7, 10 or 11 disc."));
     assert_eq!(details.disc.as_ref().unwrap().subtitle, "None chosen yet.");
     assert!(!details.ready && !dialog(&model).can_create);
     assert!(details.account.is_none() && details.access.is_none());
@@ -137,6 +137,45 @@ fn a_disc_is_checked_read_and_made_into_a_machine_whose_start_is_asked_for() {
     assert_eq!(model.selected_machine.as_deref(), Some(made.id.as_str()));
     // A plain VM boots its disc, as the GTK app starts it; the start is asked for, and not run here.
     assert!(app.jobs.whats().contains(&format!("start {}", made.id)), "{:?}", app.jobs.whats());
+}
+
+#[test]
+fn a_windows_xp_disc_can_be_created_from_the_windows_tile_without_gpu_setup() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    let folder = scratch.path("xp-disc");
+    for file in ["WIN51", "WIN51IP", "I386/TXTSETUP.SIF", "I386/SETUPLDR.BIN"] {
+        let path = folder.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "test fixture").unwrap();
+    }
+    let iso = scratch.path("xp.iso");
+    let made =
+        Command::new("genisoimage").args(["-quiet", "-J", "-o"]).arg(&iso).arg(&folder).status().unwrap();
+    assert!(made.success());
+    act(&mut app, UiAction::OpenNewMachine);
+    run(&mut app, "new machine facts");
+    act(&mut app, nm(NewMachineAction::Pick(0)));
+    act(&mut app, nm(NewMachineAction::ChooseDisc));
+    choose(&mut app, iso);
+    run(&mut app, "plan new machine");
+    let model = crate::view_model::build(&app);
+    let details = dialog(&model).details.as_ref().unwrap();
+    assert_eq!(details.verdict_title, "Windows XP");
+    assert!(details.verdict_text.contains("BIOS") && details.verdict_text.contains("by hand"));
+    assert_eq!(
+        (details.name.as_str(), details.cores.value, details.ram.value, details.disk.value),
+        ("Windows XP", 1, 1, 16)
+    );
+    assert!(details.driver.is_none() && details.account.is_none() && details.cards.is_none());
+    assert!(details.ready && dialog(&model).can_create);
+    act(&mut app, nm(NewMachineAction::Create));
+    run(&mut app, "create Windows XP");
+    assert!(app.toast.is_none(), "{:?}", app.toast);
+    let made = &app.machines.last().unwrap().machine;
+    assert_eq!(made.legacy_windows, Some(guesthouse_app_core::machine::LegacyWindows::Xp));
+    assert!(made.vars.is_empty() && !made.tpm && !made.installing);
+    assert!(app.jobs.whats().contains(&format!("start {}", made.id)));
 }
 
 #[test]

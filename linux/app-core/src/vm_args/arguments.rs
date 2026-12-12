@@ -191,7 +191,7 @@ impl VmPlan {
     }
 
     /// The plain screen, or for a Linux on an AMD card, the GL screen in its place.
-    fn screen_arguments(&self, width: u64, height: u64) -> Vec<String> {
+    pub(super) fn screen_arguments(&self, width: u64, height: u64) -> Vec<String> {
         if let Some(amd) = self.amd_boot() {
             return Self::amd_screen_arguments(amd, Some((width, height)));
         }
@@ -211,7 +211,7 @@ impl VmPlan {
 
     /// A disc is raw: QEMU is told so, rather than guessing from its first bytes. An empty tray has no
     /// format to name.
-    fn cdrom(id: &str, file: &str) -> String {
+    pub(super) fn cdrom(id: &str, file: &str) -> String {
         match file {
             "" => format!("if=none,id={id},media=cdrom,readonly=on"),
             _ => format!("if=none,id={id},format=raw,media=cdrom,readonly=on,file={}", qemu_value(file)),
@@ -320,6 +320,9 @@ impl VmPlan {
             return arguments;
         }
         if let Some(arguments) = self.android_arguments() {
+            return arguments;
+        }
+        if let Some(arguments) = self.legacy_windows_arguments() {
             return arguments;
         }
         let mut arguments = self.qemu_files_arguments();

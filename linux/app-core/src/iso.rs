@@ -4,6 +4,8 @@
 use crate::failure::{Failure, Result};
 use crate::machine::Kind;
 use crate::vm_args::on_path;
+pub use guesthouse_basics::windows_guest::LegacyWindows;
+use guesthouse_basics::windows_guest::xp_disc;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::process::{Command, Stdio};
@@ -42,9 +44,10 @@ pub struct Iso {
     /// What it is, in a few words.
     pub title: String,
     pub edition: String,
-    /// Whether it's a Windows disc, of any edition. A plain VM made from one still gets a TPM and
-    /// Secure Boot, as Windows 11's setup refuses a PC without them.
+    /// Whether it's a Windows disc, of any edition. Modern Windows discs get a TPM and Secure Boot.
     pub windows_disc: bool,
+    /// The hardware an older Windows needs, kept with the machine after the disc is ejected.
+    pub legacy_windows: Option<LegacyWindows>,
 }
 
 const UBUNTU_KERNEL: &str = "casper/vmlinuz";
@@ -73,13 +76,20 @@ fn read_ubuntu(names: &HashMap<String, &str>) -> Option<Iso> {
             title: format!("Ubuntu server, {package}"),
             edition: package.to_owned(),
             windows_disc: false,
+            legacy_windows: None,
         },
     ))
 }
 
 impl Iso {
     fn plain(title: &str) -> Self {
-        Self { kind: Kind::Plain, title: title.to_owned(), edition: String::new(), windows_disc: false }
+        Self {
+            kind: Kind::Plain,
+            title: title.to_owned(),
+            edition: String::new(),
+            windows_disc: false,
+            legacy_windows: None,
+        }
     }
 
     /// A Windows disc that doesn't install by itself.
@@ -99,6 +109,11 @@ fn wim_images(path: &str, entry: &str) -> Vec<(String, String, u32, String)> {
     let _ = child.kill();
     let _ = child.wait();
     found.as_deref().map(images_in).unwrap_or_default()
+}
+
+fn is_windows_7(images: &[(String, String, u32, String)]) -> bool {
+    !images.is_empty()
+        && images.iter().all(|(_, _, build, arch)| LegacyWindows::from_wim(*build, arch).is_some())
 }
 
 /// 7z's listing of a disc, held to a time limit as a damaged file can take for ever.
@@ -140,7 +155,7 @@ enum Look {
     /// As far as its editions, which means reading through the install image: some gigabytes, and
     /// minutes on a slow drive.
     Editions,
-    /// Only that it's Windows.
+    /// The hardware Windows needs, without choosing an unattended edition.
     Names,
 }
 
@@ -149,8 +164,8 @@ pub fn read_iso(path: &str) -> Result<Iso> {
     read_disc(path, Look::Editions)
 }
 
-/// Says what an ISO is on a PC where a Windows disc makes a plain VM whatever its edition. The edition
-/// would change nothing there, so the install image isn't read.
+/// Says what an ISO is on a PC where Windows is installed by hand. The smaller boot image is read
+/// where possible, as only the Windows generation matters for its hardware.
 pub fn read_iso_for_plain_windows(path: &str) -> Result<Iso> {
     read_disc(path, Look::Names)
 }
@@ -164,12 +179,33 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
         .collect();
     let entry = names.get("sources/install.wim").or_else(|| names.get("sources/install.esd"));
     let Some(entry) = entry else {
+        if xp_disc(names.keys().map(String::as_str)) {
+            return Ok(Iso {
+                legacy_windows: Some(LegacyWindows::Xp),
+                ..Iso::plain_windows(LegacyWindows::Xp.name())
+            });
+        }
         return Ok(read_ubuntu(&names).unwrap_or_else(|| Iso::plain("Not Windows")));
     };
+    if look == Look::Names
+        && let Some(boot) = names.get("sources/boot.wim")
+        && is_windows_7(&wim_images(path, boot))
+    {
+        return Ok(Iso {
+            legacy_windows: Some(LegacyWindows::Seven),
+            ..Iso::plain_windows(LegacyWindows::Seven.name())
+        });
+    }
+    let images = wim_images(path, entry);
+    if is_windows_7(&images) {
+        return Ok(Iso {
+            legacy_windows: Some(LegacyWindows::Seven),
+            ..Iso::plain_windows(LegacyWindows::Seven.name())
+        });
+    }
     if look == Look::Names {
         return Ok(Iso::plain_windows("Windows"));
     }
-    let images = wim_images(path, entry);
     // The best edition the disc has, not the first image on it: a disc that carries Home and Pro
     // installs Pro, as it did when Pro was the only one looked for. The answer file names the image
     // by its own name, which is what Setup's /IMAGE/NAME matches. The display name can be in the
@@ -180,7 +216,13 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
         });
         if let Some((name, shown, build, _)) = found {
             let title = format!("{shown}, build {build}");
-            return Ok(Iso { kind: Kind::Windows, title, edition: name.clone(), windows_disc: true });
+            return Ok(Iso {
+                kind: Kind::Windows,
+                title,
+                edition: name.clone(),
+                windows_disc: true,
+                legacy_windows: None,
+            });
         }
     }
     Ok(Iso::plain_windows("Windows, but not 64-bit Windows 11 Pro or IoT Enterprise LTSC"))
@@ -325,9 +367,9 @@ mod tests {
     }
 
     #[test]
-    fn where_windows_is_a_plain_vm_its_install_image_is_not_read() {
+    fn unreadable_windows_metadata_still_allows_a_plain_vm() {
         let scratch = Scratch::new();
-        // Not a WIM at all, so reading it would say it isn't Windows 11 Pro.
+        // Incomplete metadata must not stop a manual installation.
         let windows = make_iso(&scratch, "windows", &[("sources/install.wim", b"never read")]);
         let found = read_iso_for_plain_windows(&windows).unwrap();
         assert_eq!((found.kind, found.title.as_str()), (Kind::Plain, "Windows"));
@@ -386,3 +428,7 @@ mod tests {
 #[cfg(test)]
 #[path = "iso_golden.rs"]
 mod answers_golden;
+
+#[cfg(test)]
+#[path = "iso_legacy_tests.rs"]
+mod legacy_tests;

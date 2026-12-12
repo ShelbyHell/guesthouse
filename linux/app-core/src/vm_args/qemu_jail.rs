@@ -125,8 +125,7 @@ impl VmPlan {
     }
 
     /// Ubuntu's line is its own: SeaBIOS from QEMU's files, NAT with its SSH forward, and none of the
-    /// machine's network or shared folder settings. Every other line has those, and boots OVMF, which
-    /// keeps its settings in a file of the machine's.
+    /// machine's network or shared folder settings. Every other line has those settings too.
     fn has_machine_line(&self) -> bool {
         !matches!(self.boot, Boot::Ubuntu(_) | Boot::UbuntuInstall(_))
     }
@@ -242,7 +241,7 @@ impl VmPlan {
         if let Some(folder) = &self.qemu_files {
             plan.grant(Grant::Read, folder);
         }
-        if self.has_machine_line() {
+        if self.has_machine_line() && self.legacy_windows_boot().is_none() {
             plan.grant(Grant::Read, self.firmware_code()).grant(Grant::Write, &self.vars);
         }
         // A disc chosen while it runs is outside the jail, and the guest sees an empty drive.

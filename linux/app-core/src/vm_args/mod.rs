@@ -12,6 +12,7 @@ mod disk_node;
 mod drive_rules;
 mod drives;
 mod forwarding_jail;
+mod legacy_windows;
 mod macos;
 mod nic;
 mod own_linux;
@@ -47,7 +48,7 @@ use crate::firmware::Firmware;
 use crate::gpu_identity::{PciIdentity, shown_identity};
 use crate::jailing::LAUNCHER;
 use crate::linux::card::ForwardedCard;
-use crate::machine::{Drive, ExtraDisk, Kind, Machine};
+use crate::machine::{Drive, ExtraDisk, Kind, LegacyWindows, Machine};
 use crate::network::{Forward, Mode};
 use crate::only_through::{OnlyThrough, dns_now};
 use guesthouse_daemon::memory_files::MemoryFiles;
@@ -150,6 +151,7 @@ pub struct NetworkPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmPlan {
     pub boot: Boot,
+    pub legacy_windows: Option<LegacyWindows>,
     pub slot: Slot,
     /// The machine's id, which an Ubuntu guest's QEMU goes by.
     pub name: String,
@@ -301,6 +303,7 @@ impl VmPlan {
         let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
         Self {
             boot,
+            legacy_windows: machine.legacy_windows,
             slot,
             name: machine.id.clone(),
             qemu: context.paths.qemu.clone(),

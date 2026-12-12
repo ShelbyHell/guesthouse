@@ -123,6 +123,7 @@ fn machine_from(
         refresh_hz: carried.refresh_hz,
         hdr: carried.hdr,
         kind: carried.kind,
+        legacy_windows: carried.legacy_windows,
         vram_gib: carried.vram_gib,
         tpm: carried.tpm,
         overlay: carried.overlay,

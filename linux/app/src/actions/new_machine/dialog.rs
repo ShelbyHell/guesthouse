@@ -37,7 +37,7 @@ impl Pick {
 
     pub fn note(self) -> &'static str {
         match self {
-            Self::Windows => "With the GPU. From a Windows disc.",
+            Self::Windows => "From a Windows disc. XP and 7 use compatible hardware.",
             Self::Ubuntu => "Installs itself, with the GPU.",
             Self::Android => "Its own image. Play services if you want them.",
             Self::Macos => "Apple's installer is downloaded.",
@@ -49,7 +49,9 @@ impl Pick {
     /// What the details say before a disc is chosen.
     pub fn disc_note(self) -> &'static str {
         match self {
-            Self::Windows => "Choose a Windows 10 or 11 disc. Its edition and language are read from it.",
+            Self::Windows => {
+                "Choose a Windows XP, 7, 10 or 11 disc. XP and 7 install by hand with BIOS and IDE."
+            }
             Self::Ubuntu => "It installs with no hands, and gets the GPU.",
             _ => "Choose the disc to install from. A system Guesthouse doesn't know runs on the CPU.",
         }

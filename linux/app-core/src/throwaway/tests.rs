@@ -23,6 +23,7 @@ fn plain(scratch: &Scratch, context: &Context) -> Machine {
         iso: scratch.write("disc.iso", "disc").display().to_string(),
         kind: Kind::Plain,
         windows_disc: true,
+        legacy_windows: None,
         cores: 1,
         ram_gib: 1,
         disk_gib: 1,
