@@ -26,6 +26,8 @@
 #   GUESTHOUSE_NOTARY_KEY_ID, GUESTHOUSE_NOTARY_ISSUER_ID, GUESTHOUSE_NOTARY_KEY_PATH
 #                                  the App Store Connect key that notarises. With none of the three
 #                                  the build is not notarised, and says so.
+#   GUESTHOUSE_WINDOWS_APP_HELPER  absolute path to the Windows ARM64 guesthouse-guest.exe to bundle
+#                                  as Contents/Resources/GuesthouseOsmose.exe at build time.
 #   GUESTHOUSE_HELPERS_DIR         (or --helpers) a folder of the programs the app runs, laid out as
 #                                  the app wants them: the programs (guesthouse-pvg-host,
 #                                  qemu-system-aarch64, rmhost) go to Contents/Helpers, Resources/
@@ -238,7 +240,26 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
     echo
     echo "Guesthouse itself (the app, its agent and, if they are here, guesthouse-pvg-host and guesthouse-share) is free software"
     echo "under GPL-2.0-or-later. That repository at that commit is its source: mac/, mac/host,"
-    echo "mac/pvg-host, mac/pvg-sys and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    echo "mac/pvg-host and shared/share. The licence is Contents/Resources/licences/Guesthouse-GPL-2.0.txt."
+    if [ -d "$app/Contents/Resources/alpine/3.25/aarch64" ]; then
+        echo
+        echo "The Alpine APKs in Contents/Resources/alpine contain the Linux graphics driver from"
+        echo "guest/drivers/linux-pvg at this commit and KosmicKrisp from the Mesa tree pinned by"
+        echo "mac/build-kosm-host.sh. The kernel and Mesa APKs include licences under usr/share/licenses."
+        echo "The build instructions are in guest/drivers/linux-pvg/package/alpine/README.md."
+    fi
+    if [ -d "$app/Contents/Resources/kali/2026.3/arm64" ]; then
+        echo
+        echo "The Kali Debian packages in Contents/Resources/kali contain the Linux driver from"
+        echo "guest/drivers/linux-pvg at this commit and Mesa's KosmicKrisp Vulkan driver."
+        echo "See /usr/share/doc/guesthouse-kosm-* in the guest for licences, including SPIRV-Tools"
+        echo "when bundled. Build instructions are in guest/drivers/linux-pvg/package/kali/README.md."
+    fi
+    if [ -f "$app/Contents/Resources/GuesthouseOsmose.exe" ]; then
+        echo
+        echo "The Windows session helper (Contents/Resources/GuesthouseOsmose.exe) is also under"
+        echo "GPL-2.0-or-later. Its source is guest/windows/app at the same commit."
+    fi
     if [ -f "$app/Contents/Helpers/rmhost" ]; then
         remoteman_version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
         remoteman_commit=$(sed -n 's/^ *"commit": *"\([^"]*\)".*/\1/p' "$here/rmhost/remoteman-source.json")
@@ -269,12 +290,11 @@ cp "$licence_file" "$app/Contents/Resources/licences/Guesthouse-GPL-2.0.txt"
         echo "shared/mcp/mcp.json of the repository above pins by its SHA-256; its source is"
         echo "https://github.com/ruxnlabs/ruxn-mcp."
     fi
-    if [ -f "$app/Contents/Resources/qemu/pvgfb.rom" ]; then
+    if [ -f "$app/Contents/Resources/qemu/kosmfb.rom" ]; then
         echo
-        echo "pvgfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
-        echo "screen on the graphics device before the guest has a driver, and kosmfb.rom beside it is the"
-        echo "same driver built for the device that has Kosmodrom alone. It is MIT-licensed, and its source"
-        echo "is mac/pvgfb of the repository above, built by mac/pvgfb/build.sh."
+        echo "kosmfb.rom (Contents/Resources/qemu) is a UEFI driver of ours that gives a guest's firmware a"
+        echo "screen on Kosmodrom's device before the guest has a driver. It is MIT-licensed, and its source"
+        echo "is mac/kosmfb of the repository above, built by mac/kosmfb/build.sh."
     fi
 } >"$app/Contents/Resources/NOTICE.txt"
 

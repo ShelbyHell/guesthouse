@@ -43,10 +43,15 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   allow-mcp                  (via set MACHINE allow-mcp on|off)
   mcp-screen MACHINE         local stdio screenshot & input handler for ruxn-mcp
   set MACHINE KEY VALUE      cores, ram, network, bridge, mac, sound, start-with-pc,
-                             auto-snapshot, throwaway, share, share-read-only, tpm,
-                             secure-boot, remote-desktop, ssh, allow-mcp
+                             auto-snapshot, throwaway, share, share-read-only,
+                             share-virtiofs, share-project-files, tpm, secure-boot,
+                             remote-desktop, ssh, allow-mcp, disk-flush
+  set MACHINE disk-flush full|fsync|none
+                             default fsync. none ignores flushes and risks data loss
   forward MACHINE add|remove tcp|udp HOST GUEST
   disk MACHINE list|add GIB [--folder PATH]|attach PATH|grow GIB|remove N [--delete]
+  disk MACHINE controller N nvme|virtio-blk|virtio-blk-iothread
+                             stopped Linux guest, extra disk number from disk list
 
   idle MACHINE               check guest CPU and session activity
   lean MACHINE               apply Lean Windows debloat to a running guest
@@ -55,6 +60,14 @@ pub const USAGE: &str = "usage: guesthouse-vm COMMAND [ARGS]
   usb attach|detach MACHINE ID
   telemetry                  show host memory, GPU share, and per-VM metrics
   check-update [--nightly]   check for newer Guesthouse releases
+
+For Linux VirtIO-FS, shut down, choose a share, set share-read-only on, then
+share-virtiofs on. Only set share-read-only off to allow changes and deletions
+in that folder. While shut down, set share-project-files on|off independently.
+Turning it on exposes all dotfiles, including .env and .git, to the guest.
+With write access the guest can change Git configuration, hooks, owner
+permissions and timestamps. Choosing a folder or switching back to 9p
+restores Read Only and turns off Project Files.
 
 MACHINE may be a machine ID or name (case-insensitive).";
 
@@ -258,27 +271,39 @@ fn find_share_program() -> Option<std::path::PathBuf> {
     crate::tools::locate(crate::tools::Tool::Share, &places).ok().map(|f| f.path)
 }
 
-fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) {
+fn populate_share_for_command(machine: &Machine, launch: &mut launch::Launch) -> Result<(), Problem> {
     if launch.shared_folder.is_some() {
-        return;
+        return Ok(());
     }
     let Some(folder) = machine.shared_folder.as_deref().filter(|p| !p.is_empty()) else {
-        return;
+        return Ok(());
     };
     let way = match launch.kind.as_str() {
+        launch::LINUX if machine.shared_folder_virtiofs => {
+            launch::ShareWay::VirtioFs { project_files: machine.shared_folder_project_files }
+        }
+        _ if machine.shared_folder_virtiofs => {
+            return Err(Problem::Failed("VirtIO-FS requires a Linux guest.".into()));
+        }
         launch::LINUX => launch::ShareWay::Virtio9p { mount_tag: launch::SHARE_MOUNT_TAG.to_owned() },
         launch::WINDOWS => {
-            let Some(program) = find_share_program() else { return };
-            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return };
-            launch::ShareWay::WebDav { program, key }
+            let Some(program) = find_share_program() else { return Ok(()) };
+            let Ok(key) = crate::share::share_key(Path::new(&machine.folder)) else { return Ok(()) };
+            // A standalone QEMU command has no agent to run a socket server.
+            launch::ShareWay::WebDav { program, key, socket: false }
         }
-        _ => return,
+        _ => return Ok(()),
     };
     launch.shared_folder = Some(launch::SharedFolder {
-        path: std::path::PathBuf::from(folder),
+        path: if matches!(way, launch::ShareWay::VirtioFs { .. }) {
+            machine.virtiofs_path(folder).map_err(Problem::Failed)?
+        } else {
+            folder.into()
+        },
         read_only: machine.shared_folder_read_only,
         way,
     });
+    Ok(())
 }
 
 fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
@@ -286,7 +311,7 @@ fn show_command(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
         .launch
         .clone()
         .ok_or_else(|| Problem::Failed(format!("{} has no launch configuration.", machine.name)))?;
-    populate_share_for_command(machine, &mut launch);
+    populate_share_for_command(machine, &mut launch)?;
     let quoted: Vec<String> = launch::qemu_args(&launch).into_iter().map(|a| shell_quote(&a)).collect();
     writeln!(out, "qemu-system-aarch64 \\")?;
     for (idx, arg) in quoted.iter().enumerate() {
@@ -395,6 +420,149 @@ mod tests {
     }
 
     #[test]
+    fn disk_controller_round_trip_and_rejection() {
+        use crate::extra_disks::DiskController;
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        let folder = machines.join("test");
+        fs::create_dir_all(&folder).unwrap();
+        for file in ["disk.img", "code.fd", "vars.fd", "data.img"] {
+            fs::write(folder.join(file), b"payload").unwrap();
+        }
+        let config = folder.join(store::MACHINE_FILE);
+        let mut settings = serde_json::json!({
+            "name":"Test", "kind":"windows", "cores":2, "memory_mb":2048,
+            "disk":"disk.img", "firmware_code":"code.fd", "firmware_vars":"vars.fd",
+            "extra_disks":[{"path":"data.img","read_only":true,"label":"Data","future":1}]
+        });
+        fs::write(&config, settings.to_string()).unwrap();
+        let change = |n: &str, name: &str| run_str(&machines, &["disk", "test", "controller", n, name]);
+        assert!(change("1", "virtio-blk").is_err());
+        settings["kind"] = "linux".into();
+        fs::write(&config, settings.to_string()).unwrap();
+        assert!(change("0", "virtio-blk").is_err());
+        assert!(change("2", "virtio-blk").is_err());
+        assert!(change("1", "unknown").is_err());
+        assert!(run_str(&machines, &["disk", "test", "list"]).unwrap().contains("(nvme)"));
+        // A second settings change waits for one that holds the folder, then goes through.
+        let held = fs::File::open(&folder).unwrap();
+        held.lock().unwrap();
+        let waiting = std::thread::spawn({
+            let machines = machines.clone();
+            move || run_str(&machines, &["disk", "test", "controller", "1", "virtio-blk"]).is_ok()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!fs::read_to_string(&config).unwrap().contains("virtio-blk"));
+        drop(held);
+        assert!(waiting.join().unwrap());
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(written["extra_disks"][0]["controller"], "virtio-blk");
+        change("1", "virtio-blk-iothread").unwrap();
+        let copy = crate::duplicate::duplicate(&machines, "test", "Copy", false).unwrap();
+        let archive = dir.0.join("test.guesthouse");
+        crate::carry::export(&machines, "test", &archive).unwrap();
+        let imported = crate::carry::import(&machines, &archive, None, None).unwrap();
+        for id in ["test", &copy, &imported] {
+            let m = store::find(&machines, id).unwrap();
+            let extra = &m.extra_disks[0];
+            assert_eq!(extra.controller, DiskController::VirtioBlkIoThread);
+            assert!(extra.read_only);
+            assert_eq!(extra.label.as_deref(), Some("Data"));
+            assert_eq!(fs::read(&extra.path).unwrap(), b"payload");
+            let launch = m.launch.unwrap();
+            assert_eq!(launch.extra_disks[0].controller, extra.controller);
+        }
+        // A copy keeps every key of the entry, a newer version's too.
+        let copied: serde_json::Value =
+            serde_json::from_slice(&fs::read(machines.join(&copy).join(store::MACHINE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(copied["extra_disks"][0]["future"], 1);
+        assert_eq!(copied["extra_disks"][0]["path"], "extra-1.img");
+        change("1", "nvme").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(config).unwrap()).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn virtiofs_writes_are_explicit_and_limited_to_the_selected_folder() {
+        let dir = scratch();
+        let machines = dir.0.join("Support/Machines");
+        let vm = machines.join("lin");
+        let first = dir.0.join("First");
+        let second = dir.0.join("Second");
+        for folder in [&vm, &first, &second] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(
+            vm.join(store::MACHINE_FILE),
+            serde_json::json!({
+                "name": "lin", "kind": "linux", "cores": 2, "memory_mb": 2048,
+                "disk": "disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let set = |key, value| run_str(&machines, &["set", "lin", key, value]);
+        let command = || run_str(&machines, &["command", "lin"]).unwrap();
+        let show = || run_str(&machines, &["show", "lin"]).unwrap();
+        set("share", first.to_str().unwrap()).unwrap();
+        assert!(command().contains("virtio-9p-pci"));
+        assert!(set("share-project-files", "on").is_err());
+        assert!(set("share-virtiofs", "on").is_err());
+        set("share-read-only", "on").unwrap();
+        set("share-virtiofs", "on").unwrap();
+        assert!(command().contains("guesthouse-fs-pci"));
+        assert!(!command().contains("writable="));
+        assert!(!command().contains("project="));
+        assert!(show().contains("Share project files: off"));
+        assert!(set("share-project-files", "maybe").is_err());
+        set("share-project-files", "on").unwrap();
+        assert!(command().contains("First,project=on"));
+        assert!(show().contains("Share project files: on"));
+        assert!(show().contains("Share read-only: on"));
+        let run = store::run_folder(&machines, "lin");
+        fs::create_dir_all(&run).unwrap();
+        let pid = run.join(crate::agent::PID_FILE);
+        let me = crate::process::identify(std::process::id() as i32).unwrap();
+        crate::process::write_file(&pid, &me).unwrap();
+        assert!(set("share-read-only", "off").is_err());
+        assert!(set("share-project-files", "off").is_err());
+        assert!(set("share", second.to_str().unwrap()).is_err());
+        assert!(set("share-virtiofs", "off").is_err());
+        fs::remove_file(pid).unwrap();
+
+        set("share-read-only", "off").unwrap();
+        let rw = command();
+        assert!(rw.contains("string=guesthouse-fs-rw") && rw.contains("First,writable=on,project=on"));
+        set("share-project-files", "off").unwrap();
+        assert!(!command().contains("project="));
+        assert!(show().contains("Share read-only: off"));
+        set("share-project-files", "on").unwrap();
+        assert_eq!(command(), rw);
+        let previous = store::find(&machines, "lin").unwrap();
+        set("share", second.to_str().unwrap()).unwrap();
+        assert!(store::set_share_read_only(&machines, &previous, false).is_err());
+        assert!(store::set_share_project_files(&machines, &previous, true).is_err());
+        assert!(show().contains("Share read-only: on"));
+        assert!(show().contains("Share project files: off"));
+        let ro = command();
+        assert!(ro.contains("guesthouse-fs-pci") && ro.contains("Second") && !ro.contains("writable="));
+        set("share-read-only", "off").unwrap();
+        assert!(command().contains("Second,writable=on"));
+        set("share-read-only", "on").unwrap();
+        assert_eq!(command(), ro);
+        set("share-read-only", "off").unwrap();
+        set("share-project-files", "on").unwrap();
+        set("share-virtiofs", "off").unwrap();
+        let nine_p = command();
+        assert!(nine_p.contains("virtio-9p-pci") && nine_p.contains("readonly=on"));
+        set("share-virtiofs", "on").unwrap();
+        assert_eq!(command(), ro);
+    }
+
+    #[test]
     fn cli_end_to_end_new_settings_forward_disk_snapshots_duplicate_remove() {
         let dir = scratch();
         let machines = dir.0.join("Machines");
@@ -470,5 +638,43 @@ mod tests {
         run_str(&machines, &["set", "testbox", "share", shared.0.to_str().unwrap()]).unwrap();
         let share_cmd = run_str(&machines, &["command", "testbox"]).unwrap();
         assert!(share_cmd.contains("virtio-9p-pci"), "{share_cmd}");
+    }
+
+    #[test]
+    fn disk_flush_is_saved_per_machine_and_only_applied_to_writable_disks() {
+        let dir = scratch();
+        let machines = dir.0.join("Machines");
+        for kind in ["windows", "linux"] {
+            let folder = machines.join(kind);
+            fs::create_dir_all(&folder).unwrap();
+            let settings = serde_json::json!({
+                "name": kind, "kind": kind, "cores": 2, "memory_mb": 2048,
+                "disk": "main,disk.img", "firmware_code": "code.fd", "firmware_vars": "vars.fd",
+                "stick": "stick.img",
+                "extra_disks": [{"path":"data.img"}, {"path":"fixed.img", "read_only":true}]
+            });
+            fs::write(folder.join(store::MACHINE_FILE), settings.to_string()).unwrap();
+        }
+        let command = |id| run_str(&machines, &["command", id]).unwrap();
+        let original = command("linux");
+        assert!(run_str(&machines, &["show", "linux"]).unwrap().contains("Disk flush:      fsync"));
+        let set = |mode| run_str(&machines, &["set", "linux", "disk-flush", mode]);
+        for (mode, option) in [("full", "file.full-fsync=on"), ("none", "cache.no-flush=on")] {
+            let message = set(mode).unwrap();
+            assert_eq!(message.contains("Warning"), mode == "none");
+            let args = command("linux");
+            assert_eq!(args.matches(option).count(), 3);
+            for path in ["main,,disk.img", "stick.img", "data.img"] {
+                assert!(args.lines().any(|line| line.contains(path) && line.contains(option)));
+            }
+            assert!(!command("windows").contains(option));
+            assert!(
+                run_str(&machines, &["show", "linux"]).unwrap().contains(&format!("Disk flush:      {mode}"))
+            );
+            assert!(matches!(set("bad"), Err(Problem::Usage(_))));
+            assert_eq!(command("linux"), args);
+        }
+        set("fsync").unwrap();
+        assert_eq!(command("linux"), original);
     }
 }

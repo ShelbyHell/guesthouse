@@ -69,12 +69,14 @@ pub struct GHScreenCallbacks {
     pub on_window_key_changed: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_size_settled: Option<unsafe extern "C" fn(*mut c_void, c_double, c_double, c_int, c_double)>,
     pub on_drop_files: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    pub on_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_release_leaving: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_send_keys_index: Option<unsafe extern "C" fn(*mut c_void, c_int)>,
     pub on_shut_down: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_resources_visible: Option<unsafe extern "C" fn(*mut c_void, bool)>,
     pub on_toggle_stats: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_start_machine: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_continue_machine: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_report_problem: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_open_preferences: Option<unsafe extern "C" fn(*mut c_void)>,
     pub on_capture_device: Option<unsafe extern "C" fn(*mut c_void, bool)>,
@@ -88,6 +90,17 @@ unsafe extern "C" {
     pub fn CFRetain(cf: *const c_void) -> *const c_void;
     pub fn CFRelease(cf: *const c_void);
     pub fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueueT;
+    pub fn IOSurfaceGetID(surface: IOSurfaceRef) -> u32;
+    pub fn IOSurfaceIsInUse(surface: IOSurfaceRef) -> bool;
+    pub fn dispatch_time(when: u64, delta: i64) -> u64;
+    pub fn dispatch_after_f(
+        when: u64,
+        queue: DispatchQueueT,
+        ctx: *mut c_void,
+        f: unsafe extern "C" fn(*mut c_void),
+    );
+    pub fn dispatch_async_f(queue: DispatchQueueT, ctx: *mut c_void, f: unsafe extern "C" fn(*mut c_void));
+    pub fn dispatch_sync_f(queue: DispatchQueueT, ctx: *mut c_void, f: unsafe extern "C" fn(*mut c_void));
     pub fn dispatch_release(object: *mut c_void);
     pub fn mach_absolute_time() -> u64;
 
@@ -115,6 +128,7 @@ unsafe extern "C" {
         subtitle: *const c_char,
         defaults_suite: *const c_char,
         cb: GHScreenCallbacks,
+        hidden: bool,
     ) -> GHScreenUIPtr;
     pub fn gh_screen_ui_destroy(ui: GHScreenUIPtr);
     pub fn gh_screen_ui_set_media_state(
@@ -161,7 +175,6 @@ unsafe extern "C" {
         sound: bool,
     );
     pub fn gh_screen_ui_set_send_keys(ui: GHScreenUIPtr, titles_tsv: *const c_char);
-    pub fn gh_screen_ui_wake_display_link(ui: GHScreenUIPtr);
     pub fn gh_screen_ui_query_view_metrics(
         ui: GHScreenUIPtr,
         width: *mut c_double,
@@ -186,7 +199,10 @@ unsafe extern "C" {
     pub fn gh_screen_ui_make_first_responder(ui: GHScreenUIPtr, capture: bool);
 
     pub fn gh_screen_detect_surface_format(surface: IOSurfaceRef) -> c_int;
-    pub fn gh_screen_presenter_set_shared_event(ui: GHScreenUIPtr, retained_shared_event: *mut c_void);
+    pub fn gh_screen_presenter_set_shared_event(
+        ui: GHScreenUIPtr,
+        retained_shared_event: *mut c_void,
+    ) -> bool;
     pub fn gh_screen_presenter_update_slots(
         ui: GHScreenUIPtr,
         generation: u32,
@@ -204,6 +220,7 @@ unsafe extern "C" {
         generation: u32,
         slot: u32,
         wait_value: u64,
+        missing_event: *mut bool,
         host_time: u64,
         on_completed: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
         on_presented: Option<unsafe extern "C" fn(*mut c_void, u64, c_double)>,
@@ -244,7 +261,13 @@ unsafe extern "C" {
     ) -> *mut c_char;
 
     pub fn gh_screen_pasteboard_change_count() -> i64;
-    pub fn gh_screen_pasteboard_get_string() -> *mut c_char;
+    pub fn gh_screen_read_item(rich: bool, images: bool, kind: *mut c_int, len: *mut usize) -> *mut u8;
+    pub fn gh_screen_put_item(kind: c_int, bytes: *const u8, len: usize) -> bool;
+    pub fn gh_screen_confirm_files(ui: GHScreenUIPtr, change: i64);
+    pub fn gh_screen_drag_id(ui: GHScreenUIPtr) -> u64;
+    pub fn gh_screen_receive_files(ui: GHScreenUIPtr, json: *const c_char, drag: u64) -> bool;
+    #[cfg(test)]
+    pub fn gh_screen_test_pasteboard() -> c_int;
     pub fn gh_screen_pasteboard_set_string(text: *const c_char);
 
     pub fn guesthouse_agent_socket_path() -> *mut c_char;

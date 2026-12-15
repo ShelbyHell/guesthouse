@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
 //
-// The way to the device's tasks under ruxnwddm, the WDDM driver: ruxnpvg's
-// task controls (ruxnpvg_ioctl.h), unchanged, carried by D3DKMTEscape on a
-// kernel device this library makes on our adapter, instead of by
-// DeviceIoControl on \\.\ruxnpvg. The driver's side is pvg_client.c in
-// ruxnwddm. The kernel device is the task's handle: the task, its buffer
-// objects and its surfaces go when the device is destroyed, or when the
-// process ends.
+// The way to ruxnwddm, the WDDM driver: its escapes (ruxnwddm_escape.h),
+// carried by D3DKMTEscape on a kernel device this library makes on our
+// adapter. The kernel device is the process's handle on the driver: its
+// Kosmodrom context and its surfaces go when the device is destroyed, or
+// when the process ends.
 //
-// Our adapter answers ruxnwddm's KOSM_INFO, or PVG_INFO on older drivers. The few
-// kernel-thunk structures needed are declared here from their published
-// layouts, since llvm-mingw has no d3dkmthk.h; the functions are gdi32's.
+// Our adapter answers ruxnwddm's KOSM_INFO. The few kernel-thunk structures
+// needed are declared here from their published layouts, since llvm-mingw
+// has no d3dkmthk.h; the functions are gdi32's.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winioctl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -77,7 +76,6 @@ typedef NTSTATUS(APIENTRY *ESCAPE)(const KMT_ESCAPE *);
 static ESCAPE escape_fn;
 static D3DKMT_HANDLE adapter, device;
 static LUID adapter_luid;
-static bool kosm_only;
 
 static void fill_header(struct ruxnwddm_escape_header *h, unsigned int command)
 {
@@ -106,28 +104,21 @@ static BOOL send_escape(D3DKMT_HANDLE on_adapter, D3DKMT_HANDLE on_device, void 
 }
 
 // Whether ruxnwddm answers on this adapter.
-static BOOL is_ours(D3DKMT_HANDLE candidate, bool *only)
+static BOOL is_ours(D3DKMT_HANDLE candidate, pvg_kmt_log_fn log)
 {
 	struct ruxnwddm_escape_kosm_info kosm = {0};
-	struct ruxnwddm_escape_pvg_info info;
+	NTSTATUS st;
+	char line[128];
 
 	fill_header(&kosm.header, RUXNWDDM_ESCAPE_KOSM_INFO);
 	kosm.header.status = STATUS_NOT_SUPPORTED_CODE;
-	if (send_escape(candidate, 0, &kosm, sizeof(kosm), NULL) && kosm.header.status == 0 &&
-	    kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC) {
-		*only = kosm.kosm_only != 0;
+	if (send_escape(candidate, 0, &kosm, sizeof(kosm), &st) && kosm.header.status == 0 &&
+	    kosm.header.magic == RUXNWDDM_ESCAPE_MAGIC)
 		return TRUE;
-	}
-	memset(&info, 0, sizeof(info));
-	fill_header(&info.header, RUXNWDDM_ESCAPE_PVG_INFO);
-	info.header.status = STATUS_NOT_SUPPORTED_CODE;
-	return send_escape(candidate, 0, &info, sizeof(info), NULL) && info.header.status == 0 &&
-	       info.header.magic == RUXNWDDM_ESCAPE_MAGIC;
-}
-
-bool pvg_kmt_kosm_only(void)
-{
-	return kosm_only;
+	snprintf(line, sizeof(line), "KMT skip adapter %u: KOSM_INFO nt=0x%08lx header=0x%08x",
+		 candidate, (ULONG)st, kosm.header.status);
+	log(line);
+	return FALSE;
 }
 
 LUID pvg_kmt_adapter_luid(void)
@@ -145,14 +136,18 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	KMT_ENUMADAPTERS2 en;
 	KMT_CREATEDEVICE create;
 	KMT_ADAPTERINFO selected = {0};
-	bool only = false;
 	ULONG i;
+	NTSTATUS st;
+	char line[128];
 
 	if (device)
 		return true;
 	gdi = LoadLibraryW(L"gdi32.dll");
-	if (!gdi)
+	if (!gdi) {
+		snprintf(line, sizeof(line), "FAILED: LoadLibrary gdi32 error=%lu", GetLastError());
+		log(line);
 		return false;
+	}
 	enum_fn = (ENUMADAPTERS2)(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
 	close_fn = (CLOSEADAPTER)(void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
 	create_fn = (CREATEDEVICE)(void *)GetProcAddress(gdi, "D3DKMTCreateDevice");
@@ -165,12 +160,15 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	memset(&en, 0, sizeof(en));
 	en.NumAdapters = MOST_ADAPTERS;
 	en.pAdapters = adapters;
-	if (enum_fn(&en) < 0) {
-		log("FAILED: D3DKMTEnumAdapters2");
+	st = enum_fn(&en);
+	if (st < 0 || en.NumAdapters > MOST_ADAPTERS) {
+		snprintf(line, sizeof(line), "FAILED: D3DKMTEnumAdapters2 nt=0x%08lx count=%lu",
+			 (ULONG)st, en.NumAdapters);
+		log(line);
 		goto fail;
 	}
 	for (i = 0; i < en.NumAdapters; i++) {
-		if (!selected.hAdapter && is_ours(adapters[i].hAdapter, &only)) {
+		if (!selected.hAdapter && is_ours(adapters[i].hAdapter, log)) {
 			selected = adapters[i];
 			continue;
 		}
@@ -183,16 +181,18 @@ bool pvg_kmt_open(pvg_kmt_log_fn log)
 	}
 	memset(&create, 0, sizeof(create));
 	create.hAdapter = selected.hAdapter;
-	if (create_fn(&create) < 0 || !create.hDevice) {
+	st = create_fn(&create);
+	if (st < 0 || !create.hDevice) {
 		KMT_CLOSEADAPTER close = { selected.hAdapter };
 		close_fn(&close);
-		log("FAILED: D3DKMTCreateDevice on our adapter");
+		snprintf(line, sizeof(line), "FAILED: D3DKMTCreateDevice adapter=%u nt=0x%08lx device=%u",
+			 selected.hAdapter, (ULONG)st, create.hDevice);
+		log(line);
 		goto fail;
 	}
-	// Keep the adapter, device and gdi32 escape entry point for the process task.
+	// The adapter, the device and gdi32 stay for as long as the process does.
 	adapter = selected.hAdapter;
 	adapter_luid = selected.AdapterLuid;
-	kosm_only = only;
 	device = create.hDevice;
 	return true;
 fail:
@@ -248,13 +248,6 @@ bool pvg_kmt_log(const char *text, unsigned length)
 	if (!send_escape(adapter, 0, &line, sizeof(line), NULL))
 		return false;
 	return line.header.status != (unsigned int)STATUS_NOT_SUPPORTED_CODE;
-}
-
-bool pvg_kmt_info(struct ruxnwddm_escape_pvg_info *info)
-{
-	memset(info, 0, sizeof(*info));
-	fill_header(&info->header, RUXNWDDM_ESCAPE_PVG_INFO);
-	return adapter && send_escape(adapter, 0, info, sizeof(*info), NULL) && info->header.status == 0;
 }
 
 bool pvg_kmt_kosm_escape(unsigned command, void *buf, unsigned size, LONG *status)

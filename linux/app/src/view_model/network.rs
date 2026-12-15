@@ -105,6 +105,7 @@ fn network_vm(state: &NetworkState, entry: &Entry, facts: Option<&facts::Facts>,
         }
     });
     NetworkVm {
+        large_mtu: None,
         modes: Mode::ALL.iter().map(|mode| mode.name().to_owned()).collect(),
         mode: Mode::ALL.iter().position(|mode| *mode == machine.network_mode).unwrap_or(0),
         mode_short: short,
@@ -222,6 +223,7 @@ fn sharing_vm(machine: &Machine, facts: Option<&facts::Facts>, stopped: bool, of
         has_folder: !share.is_empty(),
         read_only: machine.share_read_only,
         can_edit: off,
+        virtiofs: None,
     }
 }
 

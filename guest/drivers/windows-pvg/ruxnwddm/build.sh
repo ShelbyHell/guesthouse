@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Builds ruxnwddm.sys, the WDDM display miniport, and wddmtool.exe for
-# Windows on arm64 with clang and lld-link, as ruxnpvg/build.sh does: marks
+# Windows on arm64 with clang and lld-link: marks
 # the driver's sections not paged, and signs what it builds when SIGN_CERT
 # and SIGN_KEY name a certificate (PEM) and its key; otherwise the outputs
 # are left unsigned under their usual names. With STICK=1 it also gathers
@@ -33,7 +33,7 @@ version=10.0.28000.0
 
 mkdir -p "$out"
 
-# Microsoft's C dialect for arm64, as for ruxnpvg. Their headers trip a few
+# Microsoft's C dialect for arm64. Their headers trip a few
 # warnings our own code does not, and only those are silenced.
 base="--target=aarch64-pc-windows-msvc -fms-extensions -fms-compatibility
 	-fms-compatibility-version=19.40 -ffreestanding -nostdinc
@@ -71,8 +71,8 @@ sign() {
 }
 
 objects=
-for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape ring ring_child ring_child_refusal pages record blt_present alloc_list klog \
-		pvg_client pvg_task pvg_object pvg_submit pvg_view pvg_bo pvg_mapper pvg_surface pvg_display pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display ring_wake ring_child_stats; do
+for file in driver driver_full adapter caps allocation standard_primary paging render flip scanout vidpn present interrupt escape pages record blt_present alloc_list klog \
+		pvg_client pvg_surface pvg_cursor pvg_kosm pvg_kosm_ctx pvg_kosm_wait pvg_kosm_pages pvg_kosm_surface pvg_kosm_display; do
 	# shellcheck disable=SC2086
 	clang $kernel -c "$src/$file.c" -o "$out/$file.o"
 	objects="$objects $out/$file.o"
@@ -152,12 +152,24 @@ umd_version=$(sed -n 's/^DriverVer *= *[^,]*,\([0-9.]*\).*/\1/p' "$src/ruxnwddm-
 umd_objects=
 umd_ec_objects=
 umd_x86_objects=
+# DirectComposition exposes its interfaces through C++ in the SDK.
+compose_flags="-fno-exceptions -fno-rtti -std=c++17"
+"$umd_cc" $umd_arm64 $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-arm64/umd_compose.o"
+umd_objects="$out/umd-arm64/umd_compose.o"
+if [ "$arm64x" = 1 ]; then
+	"$umd_cc" $umd_arm64ec $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-arm64ec/umd_compose.o"
+	umd_ec_objects="$out/umd-arm64ec/umd_compose.o"
+fi
+if [ "$wow64" = 1 ]; then
+	"$umd_cc" $umd_x86 $compose_flags -c "$src/umd_compose.cpp" -o "$out/umd-x86/umd_compose.o"
+	umd_x86_objects="$out/umd-x86/umd_compose.o"
+fi
 # shellcheck disable=SC2086
 for file in umd_adapter umd_device umd_format umd_resource umd_present umd_async umd_stubs umd_log umd_util \
 		$umd_capture umd_inner umd_resource_inner umd_view umd_state umd_shader umd_draw umd_compute umd_blt umd_dxbc umd_md5 \
 		umd_residency umd_video umd_video_stubs \
-		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_present \
-		umd12_stubs umd12_diag umd12_tiled umd12_ddi0082 umd12_cmdpool umd12_query umd12_pipelib umd12_psolog umd12_heaplog umd12_stats umd12_standin umd12_probe umd12_trace umd12_trace_views umd12_trace_rec umd12_trace_pso umd12_trace_read umd12_present_convert umd12_async; do
+		umd12_inner umd12_adapter umd12_device umd12_resource umd12_state umd12_cmdlist umd12_cmdqueue umd12_present \
+		umd12_stubs umd12_diag umd12_tiled umd12_remap umd12_ddi0082 umd12_cmdpool umd12_query umd12_pipelib umd12_psolog umd12_heaplog umd12_stats umd12_standin umd12_probe umd12_trace umd12_trace_views umd12_trace_rec umd12_trace_pso umd12_trace_read umd12_present_convert umd12_async; do
 	# shellcheck disable=SC2086
 	"$umd_cc" $umd_arm64 $lab_log "-DRUXNUMD_VERSION=\"$umd_version\"" -c "$src/$file.c" -o "$out/umd-arm64/$file.o"
 	umd_objects="$umd_objects $out/umd-arm64/$file.o"
@@ -217,13 +229,14 @@ if [ "$arm64x" = 1 ]; then
 	"$umd_link" /nologo /machine:arm64x /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects $umd_ec_objects "$out/ruxnumd.res" \
-		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a"
+		"$mingw_lib/libkernel32.a" "$mingw_lib/libadvapi32.a" "$mingw_lib/libdxguid.a" "$mingw_lib/libmingwex.a" \
+		"$mingw_lib/libuser32.a" "$mingw_lib/libgdi32.a" "$mingw_lib/libdwmapi.a"
 else
 	# shellcheck disable=SC2086
 	"$umd_link" /nologo /machine:arm64 /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2 /export:OpenAdapter12 /out:"$out/ruxnumd-unsigned.dll" \
 		$umd_objects "$out/ruxnumd.res" \
-		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib"
+		"$sdk_lib/kernel32.Lib" "$sdk_lib/AdvAPI32.Lib" "$sdk_lib/dxguid.lib" "$sdk_lib/User32.Lib" "$sdk_lib/Gdi32.Lib" "$sdk_lib/dwmapi.lib"
 fi
 sign "$out/ruxnumd-unsigned.dll" "$out/ruxnumd.dll"
 
@@ -232,7 +245,8 @@ if [ "$wow64" = 1 ]; then
 	"$umd_link" /nologo /machine:x86 /safeseh:no /dll /subsystem:windows /nodefaultlib /release /force:multiple \
 		/entry:DllMain /export:OpenAdapter10_2=_OpenAdapter10_2@4 /export:OpenAdapter12=_OpenAdapter12@4 /out:"$out/ruxnumd32-unsigned.dll" \
 		$umd_x86_objects "$out/ruxnumd.res" \
-		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386"
+		"$mingw_x86_lib/libkernel32.a" "$mingw_x86_lib/libadvapi32.a" "$mingw_x86_lib/libdxguid.a" "$mingw_x86_lib/libmingwex.a" "$clang_rt_i386" \
+		"$mingw_x86_lib/libuser32.a" "$mingw_x86_lib/libgdi32.a" "$mingw_x86_lib/libdwmapi.a"
 	sign "$out/ruxnumd32-unsigned.dll" "$out/ruxnumd32.dll"
 	"$mingw_bin/llvm-readobj" --file-headers --coff-exports "$out/ruxnumd32.dll" > "$out/ruxnumd32-inspect.txt"
 	grep -q "IMAGE_FILE_MACHINE_I386" "$out/ruxnumd32-inspect.txt" || {
@@ -270,8 +284,8 @@ if [ "${STICK:-0}" = 1 ]; then
 		wow64_stick="$out/ruxnumd32.dll"
 	fi
 	# shellcheck disable=SC2086
-	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/ruxnwddm.inf" "$src/wddm.ps1" \
-		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-ring.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
+	cp "$out/dispcfg.exe" "$out/umdtest.exe" "$out/ruxnwddm.sys" "$out/ruxnumd.dll" $wow64_stick "$out/wddmtool.exe" "$src/wddm.ps1" \
+		"$src/wddm-install.cmd" "$src/wddm-check.cmd" "$src/wddm-solo.cmd" "$src/wddm-full.cmd" "$src/wddm-dxdiag.cmd" "$src/wddm-umd.cmd" "$src/wddm-collect.cmd" "$src/wddm-dwm.cmd" "$src/wddm-trace.cmd" "$src/wddm-dwmrun.cmd" "$src/ruxnwddm-full.inf" \
 		${STICK_EXTRA:-} "$out/stick/"
 	echo "built $out/ruxnwddm.sys and wddmtool.exe; for the stick: $out/stick/"
 else

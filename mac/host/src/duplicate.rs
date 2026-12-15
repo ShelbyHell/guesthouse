@@ -6,7 +6,7 @@
 //! forwards) are stripped and any custom MAC address is regenerated so the copy can safely run
 //! alongside the original.
 
-use crate::create::{self, CODE_FILE, DISK_FILE, ROM_FILE, VARS_FILE};
+use crate::create::{self, CODE_FILE, DISK_FILE, VARS_FILE};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE};
 use crate::throwaway::DELETE_WHEN_STOPPED;
@@ -17,6 +17,9 @@ const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
     "shared_folder_read_only",
+    "shared_folder_virtiofs",
+    "shared_folder_virtiofs_write",
+    "shared_folder_virtiofs_project",
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
@@ -26,6 +29,8 @@ const DROP_KEYS: &[&str] = &[
     "installer_command_line",
     "answer_disc",
     "stick",
+    // A key older versions wrote; its file is not copied.
+    "option_rom",
 ];
 
 /// Clones stopped machine `id` into a new machine named `name` and returns its id.
@@ -65,8 +70,8 @@ fn populate_copy(
         (&launch.firmware_code, CODE_FILE),
         (&launch.firmware_vars, VARS_FILE),
     ];
-    if let Some(rom) = &launch.option_rom {
-        files.push((rom, ROM_FILE));
+    if let Some(rom) = &launch.kosm_rom {
+        files.push((rom, crate::launch::KOSM_ROM_FILE));
     }
     for (from, target) in files {
         create::clone_or_copy(from, &dest.join(target))
@@ -76,22 +81,29 @@ fn populate_copy(
     if source_tpm.is_dir() {
         crate::security::copy_tpm_state(&source_tpm, &dest.join(crate::security::TPM_DIR))?;
     }
-    let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
-    for (idx, extra) in source.extra_disks.iter().enumerate() {
-        let filename = format!("extra-{}.img", idx + 1);
-        create::clone_or_copy(Path::new(&extra.path), &dest.join(&filename))
-            .map_err(|e| format!("Cannot copy extra disk {} for the duplicate: {e}", idx + 1))?;
-        cloned_extras.push(serde_json::json!({
-            "path": filename,
-            "label": extra.label,
-            "read_only": extra.read_only,
-        }));
-    }
-
     let raw = fs::read_to_string(Path::new(&source.folder).join(MACHINE_FILE))
         .map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
+    // Each copied entry keeps every key of the source's own (its controller, and any a newer
+    // version wrote); only the file it names is the copy's.
+    let stored =
+        settings.get("extra_disks").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    if stored.len() != source.extra_disks.len() {
+        return Err("The extra disk list changed while copying.".into());
+    }
+    let mut cloned_extras = Vec::with_capacity(source.extra_disks.len());
+    for (idx, (extra, mut entry)) in source.extra_disks.iter().zip(stored).enumerate() {
+        let filename = format!("extra-{}.img", idx + 1);
+        create::clone_or_copy(Path::new(&extra.path), &dest.join(&filename))
+            .map_err(|e| format!("Cannot copy extra disk {} for the duplicate: {e}", idx + 1))?;
+        let Some(object) = entry.as_object_mut() else {
+            return Err(format!("extra_disks[{idx}] in {MACHINE_FILE} must be a JSON object."));
+        };
+        object.insert("path".into(), filename.into());
+        cloned_extras.push(entry);
+    }
+
     let Some(map) = settings.as_object_mut() else {
         return Err(format!("{MACHINE_FILE} must be a JSON object."));
     };
@@ -100,11 +112,6 @@ fn populate_copy(
     map.insert("disk".into(), DISK_FILE.into());
     map.insert("firmware_code".into(), CODE_FILE.into());
     map.insert("firmware_vars".into(), VARS_FILE.into());
-    if launch.option_rom.is_some() {
-        map.insert("option_rom".into(), ROM_FILE.into());
-    } else {
-        map.remove("option_rom");
-    }
     if cloned_extras.is_empty() {
         map.remove("extra_disks");
     } else {
@@ -174,8 +181,10 @@ mod tests {
                 "disk": DISK_FILE,
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
-                "shared_folder": "/Users/test/Public",
+                "shared_folder": root.0.join("Shared"),
                 "shared_folder_read_only": true,
+                "shared_folder_virtiofs_write": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
+                "shared_folder_virtiofs_project": {"path": root.0.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
                 "remote_port": 5990,
                 "start_with_pc": true,
@@ -200,6 +209,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(machines.join(&copy_id).join(MACHINE_FILE)).unwrap())
                 .unwrap();
         assert!(raw_copy["network"]["forwards"].is_null());
+        assert!(raw_copy.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw_copy.get("shared_folder_virtiofs_project").is_none());
         assert_ne!(raw_copy["network"]["mac"].as_str(), Some("52:54:00:11:22:33"));
 
         let temp_id = duplicate(&machines, "win", "Temp Copy", true).unwrap();

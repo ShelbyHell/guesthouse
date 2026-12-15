@@ -11,6 +11,7 @@
 // Software LLC).
 
 #include "umd_inner.h"
+#include "umd_compose.h"
 
 static UMD_VIEW *view_of(void *h)
 {
@@ -132,6 +133,8 @@ static void make(UMD_DEVICE *dev, UMD_VIEW *v, UMD_RESOURCE *r, UINT kind, const
 	umd_lock(dev);
 	link_view(v, r, kind);
 	hr = umd_view_remake(dev, v);
+	if (SUCCEEDED(hr) && kind == UMD_VIEW_RENDER_TARGET && r && r->surface_token)
+		umd_compose_note(&r->surface_token);
 	umd_unlock(dev);
 	if (FAILED(hr))
 		umd_error(dev, hr, what);
@@ -556,6 +559,26 @@ static void APIENTRY destroy_uav(D3D10DDI_HDEVICE h, D3D11DDI_HUNORDEREDACCESSVI
 	destroy(h, view_of(hv.pDrvPrivate));
 }
 
+// The hidden append/counter value belongs to the inner UAV. Keep its
+// four-byte copy ordered with dispatches on the same context.
+static void APIENTRY copy_structure_count(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE dst, UINT offset,
+					 D3D11DDI_HUNORDEREDACCESSVIEW src)
+{
+	UMD_DEVICE *dev = umd_device(h);
+	UMD_RESOURCE *r = resource_of(dst);
+	UMD_VIEW *v = view_of(src.pDrvPrivate);
+
+	if (!r || !v)
+		return;
+	if (dev->stats.id)
+		InterlockedIncrement(&dev->stats.copies);
+	umd_lock(dev);
+	if (r->inner && v->inner)
+		ID3D11DeviceContext1_CopyStructureCount(dev->context_inner, (ID3D11Buffer *)r->inner, offset,
+						       (ID3D11UnorderedAccessView *)v->inner);
+	umd_unlock(dev);
+}
+
 static void APIENTRY clear_uav_uint(D3D10DDI_HDEVICE h, D3D11DDI_HUNORDEREDACCESSVIEW hv, const UINT values[4])
 {
 	UMD_DEVICE *dev = umd_device(h);
@@ -638,6 +661,7 @@ void umd_fill_views(D3DWDDM2_0DDI_DEVICEFUNCS *f)
 	f->pfnCalcPrivateUnorderedAccessViewSize = (void *)view_size;
 	f->pfnCreateUnorderedAccessView = create_uav;
 	f->pfnDestroyUnorderedAccessView = destroy_uav;
+	f->pfnCopyStructureCount = copy_structure_count;
 	f->pfnClearUnorderedAccessViewUint = clear_uav_uint;
 	f->pfnClearUnorderedAccessViewFloat = clear_uav_float;
 	f->pfnCsSetUnorderedAccessViews = cs_uavs;

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! New Machine modal view model (Install Windows, Install Linux, Use Existing Disk, Import).
+//! New Machine modal view model (Install Windows, Install Linux, Custom Linux ISO, Use Existing Disk, Import).
 
+use guesthouse_core::driver_update::package_of;
+use guesthouse_core::install::plan::{Guest, space_needed_gb};
+use guesthouse_core::install::ubuntu::Desktop;
+use guesthouse_core::install::{debian, fedora, ubuntu};
 use guesthouse_ui::areas::new_machine::{
-    AccessVm, AccountVm, DetailsVm, KindVm, NewMachineArea, NewMachineDialogVm, NumberVm, Secret, SourceRowVm,
+    AccessVm, AccountVm, ChoiceVm, DetailsVm, KindVm, NewMachineArea, NewMachineDialogVm, NumberVm, Secret,
+    SourceRowVm,
 };
 
-use crate::actions::new_machine::{MacNewKind, NewMachineState};
+use crate::actions::new_machine::{LinuxChoice, MacNewKind, NewMachineState, WindowsDisc};
 use crate::app::App;
 use crate::view_model::devices::host_limits;
 
@@ -24,24 +29,41 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     let max_ram = ((host_mem_mb / 1024).saturating_sub(2) as u32).max(2);
 
     let details = st.kind.map(|kind| {
-        let needs_disc = matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::Disk);
+        let windows = kind == MacNewKind::Windows;
+        let linux = (kind == MacNewKind::Linux).then_some(st.linux);
+        let needs_disc =
+            matches!(kind, MacNewKind::Windows | MacNewKind::Linux | MacNewKind::LinuxIso | MacNewKind::Disk);
         let subtitle = if st.source_path.is_empty() {
             match kind {
-                MacNewKind::Windows => "Choose a Windows 11 ARM64 ISO (or leave empty to download)".into(),
-                MacNewKind::Linux => "Choose a Linux ARM64 ISO or click Download".into(),
+                MacNewKind::Windows => {
+                    "Download from Microsoft, pick a language, then choose the saved ARM64 ISO.".into()
+                }
+                MacNewKind::Linux => download_line(st.linux.guest),
+                MacNewKind::LinuxIso => "Choose a bootable ARM64 UEFI Linux ISO".into(),
                 MacNewKind::Disk => "Choose an existing raw/qcow2 disk image".into(),
                 MacNewKind::Import => "Choose a .guesthouse machine bundle".into(),
             }
         } else {
-            st.source_path.clone()
+            match &st.windows_disc {
+                WindowsDisc::Checking => "Checking Windows edition, architecture and build…".into(),
+                WindowsDisc::Ready(disc) => format!("ARM64 · Build {} · {}", disc.build, st.source_path),
+                _ => st.source_path.clone(),
+            }
         };
         DetailsVm {
             verdict_title: kind.title().into(),
-            verdict_text: kind.note().into(),
+            verdict_text: if kind == MacNewKind::LinuxIso {
+                "After installation, shut down and eject the ISO in Storage. Start again to boot from disk."
+                    .into()
+            } else {
+                kind.note().into()
+            },
+            system: linux.map(system_choice),
+            desktop: linux.map(desktop_choice),
             disc: needs_disc.then_some(SourceRowVm {
                 subtitle,
                 can_download: matches!(kind, MacNewKind::Windows | MacNewKind::Linux),
-                can_choose: !st.creating,
+                can_choose: !st.creating && !matches!(st.windows_disc, WindowsDisc::Checking),
             }),
             image: None,
             play: None,
@@ -51,21 +73,34 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
             name: st.name.clone(),
             cores: NumberVm {
                 value: st.cores,
-                can_less: st.cores > 1,
+                can_less: st.cores > if windows { 2 } else { 1 },
                 can_more: st.cores < host_cores.max(2),
                 subtitle: format!("Up to {host_cores} cores"),
             },
             ram: NumberVm {
                 value: st.ram_gb,
-                can_less: st.ram_gb > 2,
+                can_less: st.ram_gb > if windows { 4 } else { 2 },
                 can_more: st.ram_gb < max_ram,
                 subtitle: format!("Up to {max_ram} GB"),
             },
             disk: NumberVm {
                 value: st.disk_gb,
-                can_less: st.disk_gb > 16,
+                can_less: st.disk_gb > if windows { 64 } else { 16 },
                 can_more: st.disk_gb < 1024,
-                subtitle: "Sparse APFS / raw image".into(),
+                subtitle: match linux {
+                    Some(linux) => format!(
+                        "Sparse APFS / raw image; the install needs about {} GB free on this Mac",
+                        space_needed_gb(linux.guest, u64::from(st.disk_gb))
+                    ),
+                    None if windows => format!(
+                        "Grows as needed. Allow {} GB free for Windows after downloading the ISO.",
+                        guesthouse_core::install::plan::space_needed_after_installer_gb(
+                            Guest::Windows,
+                            u64::from(st.disk_gb)
+                        )
+                    ),
+                    None => "Sparse APFS / raw image".into(),
+                },
             },
             place: if st.place.is_empty() {
                 "Default (~Library/Application Support/Guesthouse)".into()
@@ -73,10 +108,11 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
                 st.place.clone()
             },
             can_keep_place: !st.place.is_empty(),
+            show_all_settings: false,
             cards: None,
             driver: None,
-            account: matches!(kind, MacNewKind::Windows | MacNewKind::Linux).then(|| AccountVm {
-                note: "Windows signs in automatically; password is saved in macOS Keychain.".into(),
+            account: linux.map(|_| AccountVm {
+                note: "The password is saved in macOS Keychain.".into(),
                 user: st.user.clone(),
                 password: Secret(st.password.clone()),
                 revealed: st.show_password,
@@ -99,14 +135,79 @@ pub fn fill(app: &App, area: &mut NewMachineArea) {
     });
 
     let can_create = st.kind.is_some_and(|k| {
-        !st.name.trim().is_empty() && !st.creating && (k != MacNewKind::Disk || !st.source_path.is_empty())
+        (k != MacNewKind::Windows || st.windows_ready((host_cores, host_mem_mb)))
+            && !st.name.trim().is_empty()
+            && !st.creating
+            && (!matches!(k, MacNewKind::Disk | MacNewKind::LinuxIso) || !st.source_path.is_empty())
     });
 
     area.dialog = Some(NewMachineDialogVm {
         kinds: st.kind.is_none().then_some(kinds),
         details,
-        note: None,
+        note: (st.kind == Some(MacNewKind::Windows)).then(|| match &st.windows_disc {
+            WindowsDisc::Invalid(why) => why.clone(),
+            _ if max_ram < 4 => "Windows needs 4 GiB RAM plus 2 GiB for macOS.".into(),
+            _ => "Review the licence and sign in yourself on the Windows screen. Kosmodrom uses test signing. This VM lacks TPM and Secure Boot, so Microsoft support and updates are not guaranteed.".into(),
+        }),
         can_create,
         creating: st.creating,
     });
+}
+
+/// Install Linux's System row: the core's Linux guests with their releases, and the driver that comes
+/// with the chosen one.
+fn system_choice(linux: LinuxChoice) -> ChoiceVm {
+    let guest = linux.guest;
+    ChoiceVm {
+        labels: Guest::LINUX.iter().map(|g| g.release().to_string()).collect(),
+        chosen: Guest::LINUX.iter().position(|&g| g == guest).unwrap_or(0),
+        subtitle: format!(
+            "With the Guesthouse graphics driver for {}, from {}",
+            guest.title(),
+            host_of(package_of(guest).base)
+        ),
+    }
+}
+
+/// Install Linux's Desktop row: the desktops the core takes for the chosen guest.
+fn desktop_choice(linux: LinuxChoice) -> ChoiceVm {
+    let desktops = linux.guest.desktops();
+    ChoiceVm {
+        labels: desktops.iter().map(|&d| desktop_title(d).to_string()).collect(),
+        chosen: desktops.iter().position(|&d| d == linux.desktop).unwrap_or(0),
+        subtitle: desktop_line(linux.desktop, linux.guest),
+    }
+}
+
+pub(crate) fn desktop_title(desktop: Desktop) -> &'static str {
+    match desktop {
+        Desktop::Gnome => "GNOME",
+        Desktop::Plasma => "KDE Plasma",
+        Desktop::Weston => "Minimal",
+    }
+}
+
+fn desktop_line(desktop: Desktop, guest: Guest) -> String {
+    match desktop {
+        Desktop::Gnome => format!("{}'s own desktop.", guest.title()),
+        Desktop::Plasma => "KDE's desktop, in the style of Windows.".into(),
+        Desktop::Weston => "A plain desktop with a terminal. Quickest to install, least memory.".into(),
+    }
+}
+
+/// The Disc row with no file chosen: where the core downloads the system from, and the file it takes
+/// instead (an installer for Ubuntu, the cloud image that becomes the disk for Debian and Fedora).
+fn download_line(guest: Guest) -> String {
+    let (url, file) = match guest {
+        Guest::Debian => (debian::RELEASE_URL, "Debian's generic arm64 cloud image (.tar.xz)"),
+        Guest::Fedora => (fedora::RELEASE_URL, "Fedora's generic aarch64 cloud image (.qcow2)"),
+        _ => (ubuntu::RELEASE_URL, "an Ubuntu arm64 live server ISO"),
+    };
+    format!("{} is downloaded from {}, or choose {file}", guest.release(), host_of(url))
+}
+
+/// `cdimage.ubuntu.com` of `https://cdimage.ubuntu.com/ubuntu/...`.
+fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split('/').next().unwrap_or(rest)
 }

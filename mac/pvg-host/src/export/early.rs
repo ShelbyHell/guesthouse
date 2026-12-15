@@ -8,7 +8,7 @@
 
 use super::plan::Outcome;
 use super::{Export, FORMAT_BGRA, Publisher, pvg_export_fill_slot};
-use guesthouse_pvg_sys::GuestMemory;
+use crate::guest_memory::GuestMemory;
 use std::time::{Duration, Instant};
 
 /// How often the framebuffer is copied: enough for a boot menu and a kernel's lines.
@@ -32,14 +32,15 @@ unsafe impl Send for Picture {}
 impl Export {
     /// The firmware turned its framebuffer on, moved it, or (none) turned it off.
     pub(super) fn early(&mut self, picture: Option<Picture>) {
-        // An explicit second FB_MODE write reselects the ROM framebuffer (for
-        // example Windows SystemDisplayEnable at bugcheck IRQL). The initial
-        // announcement only registers it. The periodic copy below never takes
-        // a running desktop away from its K_SHOW surface.
-        if self.early.is_some() && picture.is_some() && self.surface.is_some() {
+        // The first announcement only registers the framebuffer. A later one
+        // reselects it, including after Linux turned it off and rebooted into
+        // a kernel without the driver. The previous surface belongs to the
+        // old boot. Periodic copies alone never take over a running desktop.
+        if self.early_seen && picture.is_some() && self.surface.is_some() {
             self.display_takes_over(false);
             self.plan.tried(&Outcome::NotDrawn);
         }
+        self.early_seen |= picture.is_some();
         self.early = picture.map(|picture| (picture, None));
     }
 

@@ -95,9 +95,8 @@ typedef struct _RUXNWDDM_KOSM_REGION {
 	PMDL mdl;
 	PVOID user_va;
 	PHYSICAL_ADDRESS phys;
-	// KOSM_REGION_SURFACE: kernel hold on a PVG mapper surface.
+	// KOSM_REGION_SURFACE: kernel hold on the surface it lies over.
 	struct pvg_surface *surface;
-	BOOLEAN owned_surface;
 } RUXNWDDM_KOSM_REGION;
 
 typedef struct _RUXNWDDM_KOSM_BIND {
@@ -130,8 +129,13 @@ struct _RUXNWDDM_KOSM_CTX {
 	ULONG bind_event_count;
 	ULONG reaping;
 	PEPROCESS process;
+	// Either a contiguous block with a temporary user MDL, or an owning
+	// MDL shared by both mappings and a kernel-only table for the helper.
 	RUXNWDDM_PAGES block;
 	PMDL block_mdl;
+	PMDL block_pages;
+	RUXNWDDM_PAGES block_table;
+	ULONG block_pieces;
 	PVOID block_va;
 	PMDL dev_mdl;
 	PVOID dev_va;
@@ -161,11 +165,9 @@ typedef struct _RUXNWDDM_KOSM_COUNTS {
 	ULONG64 shows_failed;
 	ULONG64 shows_refused;
 	ULONG64 cursor_records;
-	ULONG64 unshows;
 	ULONG64 mode_lists;
 	ULONG64 owned_shows;
 	ULONG64 owned_regions;
-	ULONG64 mapper_regions;
 	ULONG64 owned_fp16_regions;
 	ULONG64 owned_fp16_shows;
 	ULONG64 standard_fp16_shows;
@@ -215,7 +217,7 @@ struct _RUXNWDDM_KOSM {
 	ULONG64 pool_used_bytes;
 	RUXNWDDM_KOSM_COUNTS counts;
 
-	// The mapper lock protects registrations across adapter starts, including free_seq.
+	// The surfaces' lock (pvg.h) protects registrations across adapter starts, including free_seq.
 	BOOLEAN surfaces_enabled;
 	RTL_BITMAP surface_bitmap;
 	ULONG surface_ids[KOSM_SURFACES_MOST / 32u];
@@ -230,11 +232,9 @@ struct _RUXNWDDM_KOSM {
 	BOOLEAN display;
 	BOOLEAN display_all;
 	volatile LONG display_taken;
-	ULONG display_mode;
 	ULONG64 show_seq;
 	ULONG64 show_done;
 	ULONG64 show_refused;
-	ULONG refused_run;
 	ULONG modes_seq;
 	volatile LONG modes_pending;
 	RUXNWDDM_LOCK display_lock;

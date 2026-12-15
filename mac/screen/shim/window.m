@@ -35,7 +35,12 @@ static GHAppDelegate *gAppDelegate = nil;
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
     (void)sender;
-    return YES;
+    return !GHAppsActive();
+}
+
+- (NSMenu *)applicationDockMenu:(NSApplication *)sender {
+    (void)sender;
+    return GHAppsDockMenu();
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -59,7 +64,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return tf;
 }
 
-@interface GHScreenView ()
+@interface GHScreenView () <NSDraggingSource>
+@property (nonatomic, strong, nullable) NSEvent *lastDrag;
+@property (atomic) uint64_t activeDrag;
+@property (nonatomic) uint64_t nextDrag;
 @property (nonatomic) BOOL resumeKeyboard;
 @property (nonatomic, strong) NSMutableIndexSet *guestButtons;
 @property (nonatomic, strong, nullable) id hoverMonitor;
@@ -102,6 +110,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)buildOverlaysWithTitle:(NSString *)title {
     _emptyOverlay = [[NSView alloc] initWithFrame:NSZeroRect];
     _emptyOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    _emptyOverlay.wantsLayer = YES;
+    _emptyOverlay.layer.cornerRadius = 10;
     _emptyLabel = make_label(18, NSFontWeightRegular, [NSColor colorWithWhite:1.0 alpha:0.65]);
     _emptyLabel.alignment = NSTextAlignmentCenter;
     _emptyActionBtn = [NSButton buttonWithTitle:@"Start" target:self action:@selector(onEmptyAction:)];
@@ -138,12 +148,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_emptyOverlay.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_emptyOverlay.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         [_emptyOverlay.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-48],
-        [_emptyLabel.topAnchor constraintEqualToAnchor:_emptyOverlay.topAnchor],
-        [_emptyLabel.leadingAnchor constraintEqualToAnchor:_emptyOverlay.leadingAnchor],
-        [_emptyLabel.trailingAnchor constraintEqualToAnchor:_emptyOverlay.trailingAnchor],
+        [_emptyLabel.topAnchor constraintEqualToAnchor:_emptyOverlay.topAnchor constant:14],
+        [_emptyLabel.leadingAnchor constraintEqualToAnchor:_emptyOverlay.leadingAnchor constant:18],
+        [_emptyLabel.trailingAnchor constraintEqualToAnchor:_emptyOverlay.trailingAnchor constant:-18],
         [_emptyActionBtn.topAnchor constraintEqualToAnchor:_emptyLabel.bottomAnchor constant:14],
         [_emptyActionBtn.centerXAnchor constraintEqualToAnchor:_emptyOverlay.centerXAnchor],
-        [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor],
+        [_emptyActionBtn.bottomAnchor constraintEqualToAnchor:_emptyOverlay.bottomAnchor constant:-14],
 
         [_statsPill.topAnchor constraintEqualToAnchor:self.topAnchor constant:58],
         [_statsPill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
@@ -178,6 +188,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 - (void)onEmptyAction:(id)sender {
     (void)sender;
     if (_emptyActionKind == 1 && _cb.on_start_machine) _cb.on_start_machine(_cb.ctx);
+    else if (_emptyActionKind == 3 && _cb.on_continue_machine) _cb.on_continue_machine(_cb.ctx);
     else if (_emptyActionKind == 2 && _cb.on_report_problem) _cb.on_report_problem(_cb.ctx);
 }
 
@@ -224,6 +235,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         [_windowObservers addObject:token];
     };
 
+    watch(NSWindowDidChangeOcclusionStateNotification, ^(GHScreenView *v) {
+        [v reportVisibility];
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf reportVisibility]; });
     watch(NSWindowDidBecomeKeyNotification, ^(GHScreenView *v) {
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, true);
         if (v.resumeKeyboard && v.cb.on_capture_keyboard) v.cb.on_capture_keyboard(v.cb.ctx);
@@ -231,6 +246,8 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     });
     watch(NSWindowDidResignKeyNotification, ^(GHScreenView *v) {
         v.resumeKeyboard = v.captured;
+        v.activeDrag = 0;
+        v.lastDrag = nil;
         [v.guestButtons removeAllIndexes];
         [v.pillView updatePointer:NSZeroPoint inside:NO pointerLocked:NO];
         if (v.cb.on_window_key_changed) v.cb.on_window_key_changed(v.cb.ctx, false);
@@ -265,6 +282,12 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     if (hz <= 0) hz = 60;
     if (hz > 240) hz = 240;
     link.preferredFrameRateRange = CAFrameRateRangeMake((float)hz, (float)hz, (float)hz);
+}
+
+- (void)reportVisibility {
+    if (_cb.on_visible) {
+        _cb.on_visible(_cb.ctx, (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0);
+    }
 }
 
 - (void)onDisplayLink:(CADisplayLink *)link {
@@ -344,7 +367,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 }
 
 - (void)mouseMoved:(NSEvent *)event { [self emitMove:event]; }
-- (void)mouseDragged:(NSEvent *)event { [self emitMove:event]; }
+- (void)mouseDragged:(NSEvent *)event { if (self.activeDrag) _lastDrag = event; [self emitMove:event]; }
 - (void)rightMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 - (void)otherMouseDragged:(NSEvent *)event { [self emitMove:event]; }
 
@@ -357,6 +380,10 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
         if (!NSApp.active) [NSApp activate];
         if (!self.window.keyWindow) [self.window makeKeyAndOrderFront:nil];
         if (!_captured && _cb.on_capture_keyboard) _cb.on_capture_keyboard(_cb.ctx);
+        if (button == 0) {
+            _lastDrag = nil;
+            self.activeDrag = ++_nextDrag;
+        }
         [_guestButtons addIndex:button];
     } else {
         if (![_guestButtons containsIndex:button]) return;
@@ -368,7 +395,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 }
 
 - (void)mouseDown:(NSEvent *)event { [self press:event down:YES]; }
-- (void)mouseUp:(NSEvent *)event { [self press:event down:NO]; }
+- (void)mouseUp:(NSEvent *)event { self.activeDrag = 0; _lastDrag = nil; [self press:event down:NO]; }
 - (void)rightMouseDown:(NSEvent *)event { [self press:event down:YES]; }
 - (void)rightMouseUp:(NSEvent *)event { [self press:event down:NO]; }
 - (void)otherMouseDown:(NSEvent *)event { [self press:event down:YES]; }
@@ -384,6 +411,7 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
 }
 
 - (void)keyDown:(NSEvent *)event {
+    if (event.keyCode == 53) { self.activeDrag = 0; _lastDrag = nil; }
     if (!_captured) { [super keyDown:event]; return; }
     if (_cb.on_key) _cb.on_key(_cb.ctx, event.keyCode, true, event.isARepeat);
 }
@@ -423,6 +451,32 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return YES;
 }
 
+- (NSDragOperation)draggingSession:(NSDraggingSession *)session
+        sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+- (void)exportFiles:(NSArray<NSURL *> *)urls {
+    NSEvent *event = _lastDrag;
+    if (!event || !self.window.keyWindow || ![_guestButtons containsIndex:0] ||
+        !(NSEvent.pressedMouseButtons & 1) || _pointerTaken) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (p.x < NSMidX(self.bounds)) return;
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
+        NSImage *icon = [NSWorkspace.sharedWorkspace iconForFile:url.path];
+        [item setDraggingFrame:NSMakeRect(p.x-16, p.y-16, 32, 32) contents:icon];
+        [items addObject:item];
+    }
+    self.activeDrag = 0;
+    [_guestButtons removeIndex:0];
+    _lastDrag = nil;
+    if (_cb.on_mouse_button) _cb.on_mouse_button(_cb.ctx, 0, false);
+    [self beginDraggingSessionWithItems:items event:event source:self];
+}
+
 - (NSArray<NSURL *> *)droppedURLs:(id<NSDraggingInfo>)sender {
     NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     NSMutableArray<NSURL *> *out = [[NSMutableArray alloc] init];
@@ -430,11 +484,14 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return out;
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    return ([self droppedURLs:sender].count > 0 && _cb.on_drop_files) ? NSDragOperationCopy : NSDragOperationNone;
+    if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
+        !_cb.on_drop_files || ![self droppedURLs:sender].count) return NSDragOperationNone;
+    return NSDragOperationCopy;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     NSArray<NSURL *> *urls = [self droppedURLs:sender];
-    if (urls.count == 0 || !_cb.on_drop_files) return NO;
+    if (sender.draggingSource == self || !(sender.draggingSourceOperationMask & NSDragOperationCopy) ||
+        !urls.count || !_cb.on_drop_files) return NO;
     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *u in urls) [paths addObject:u.path];
     NSData *json = [NSJSONSerialization dataWithJSONObject:paths options:0 error:nil];
@@ -444,3 +501,55 @@ static NSTextField *make_label(CGFloat size, NSFontWeight weight, NSColor *color
     return YES;
 }
 @end
+
+void gh_screen_confirm_files(GHScreenUI *ui, int64_t change) {
+    __weak GHScreenView *weakView = ui->view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GHScreenView *view = weakView;
+        NSPasteboard *p = GHSessionBoard();
+        if (!view.window.keyWindow || view.window.attachedSheet || change != p.changeCount) return;
+        NSArray *urls = [p readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+        if (!urls.count || change != p.changeCount) return;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Copy Finder items to the Windows clipboard?";
+        alert.informativeText = [NSString stringWithFormat:@"%lu selected item(s), including folder contents. Up to 100 entries and 64 MiB.",
+            (unsigned long)urls.count];
+        [alert addButtonWithTitle:@"Copy"];
+        [alert addButtonWithTitle:@"Cancel"];
+        [alert beginSheetModalForWindow:view.window completionHandler:^(NSModalResponse result) {
+            GHScreenView *source = weakView;
+            if (result != NSAlertFirstButtonReturn || !source.window || change != p.changeCount) return;
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"clipboard":[urls valueForKey:@"path"],
+                @"change":@(change)} options:0 error:nil];
+            NSString *args = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+            GHScreenCallbacks cb = source.cb;
+            if (args && cb.on_drop_files) cb.on_drop_files(cb.ctx, args.UTF8String);
+        }];
+    });
+}
+
+uint64_t gh_screen_drag_id(GHScreenUI *ui) {
+    return ui->view.activeDrag;
+}
+
+bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag) {
+    @autoreleasepool {
+        NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
+        NSArray *paths = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        NSMutableArray *urls = [NSMutableArray array];
+        for (NSString *path in paths) [urls addObject:[NSURL fileURLWithPath:path]];
+        if (!urls.count) return false;
+        if (drag) {
+            __weak GHScreenView *view = ui->view;
+            if (view.activeDrag != drag) return false;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                GHScreenView *target = view;
+                if (target.activeDrag == drag) [target exportFiles:urls];
+            });
+            return true;
+        }
+        NSPasteboard *p = GHSessionBoard();
+        [p clearContents];
+        return [p writeObjects:urls];
+    }
+}

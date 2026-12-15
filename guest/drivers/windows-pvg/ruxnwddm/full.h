@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 //
-// The state and the functions of the full (render and display) driver,
-// milestone 2: allocations, devices and contexts, the fence of the one
-// engine, flips and the stand-in vertical blank, and the map of GPU virtual
-// addresses that monitored fences need. Included by ruxnwddm.h, before the
-// adapter, which holds the adapter-wide parts.
+// The state and the functions of the render and display sides:
+// allocations, devices and contexts, the fence of the one engine, flips and
+// the stand-in vertical blank, and the map of GPU virtual addresses that
+// monitored fences need. Included by ruxnwddm.h, before the adapter, which
+// holds the adapter-wide parts.
 
 #ifndef RUXNWDDM_FULL_H
 #define RUXNWDDM_FULL_H
@@ -22,11 +22,7 @@ struct pvg_surface;
 typedef struct _RUXNWDDM_ALLOCATION {
 	struct ruxnwddm_alloc_info info;
 	RUXNWDDM_DEVICE *opened_by;	// NULL for the created one
-	// The guest page behind each 4 KiB page, for primaries only, as the
-	// last page-table update named them (paging.c).
-	ULONG64 *pages;
-	ULONG page_count;
-	// The device surface it lies over, held by the display's client, for
+	// The surface it lies over, held by the display's client, for
 	// allocations made with RUXNWDDM_ALLOC_SURFACE; NULL otherwise.
 	struct pvg_surface *surface;
 	BOOLEAN standard_primary;
@@ -42,7 +38,7 @@ typedef struct _RUXNWDDM_ALLOCATION {
 struct _RUXNWDDM_DEVICE {
 	RUXNWDDM_ADAPTER *adapter;
 	HANDLE runtime_handle;
-	// Its task's client, made at its first task escape (pvg_client.c).
+	// Its client, made at its first surface control (pvg_client.c).
 	struct _RUXNWDDM_CLIENT *volatile client;
 	RUXNWDDM_LOCK kosm_ctx_lock;
 	struct _RUXNWDDM_KOSM_CTX *kosm_ctx;
@@ -72,6 +68,11 @@ typedef struct _RUXNWDDM_FLIP {
 	BOOLEAN running;
 	volatile BOOLEAN stopping;
 	volatile BOOLEAN vsync_enabled;
+	KSPIN_LOCK vsync_lock;		// serializes arming, ControlInterrupt and teardown
+	BOOLEAN vsync_armed;		// includes a callback in progress
+	BOOLEAN vsync_after_idle;	// exclude the deliberate pause from frame gaps
+	ULONG64 vsync_parked_since, vsync_parked_100ns;
+	ULONG64 vsync_parks, vsync_reports;
 	volatile LONG64 presented_address;	// Kosm K_SHOW acknowledged by the helper
 	volatile LONG mpo_primary;
 	volatile LONG64 presented_id;
@@ -80,27 +81,22 @@ typedef struct _RUXNWDDM_FLIP {
 	ULONG resize_width, resize_height, resize_hz;
 	BOOLEAN deferred_modeset, waiting_for_frame;
 	struct pvg_surface *resize_surface;	// protected by display_client->lock
-	ULONG64 standard_shows;
+	ULONG64 standard_shows, copied_count;
 	volatile LONG monitor_pending;
-	PHYSICAL_ADDRESS address;	// as SetVidPnSourceAddress gave it
 	// Written at the interrupt's level, so with interlocked stores only.
 	RUXNWDDM_ALLOCATION *volatile shown;
 	RUXNWDDM_ALLOCATION *volatile copying;
 	// The allocation whose surface the display was last told to show.
 	RUXNWDDM_ALLOCATION *swapped;
-	volatile BOOLEAN shown_has_surface;	// the shown allocation lies over a surface
-	ULONG64 shown_count;		// flips turned into a swap of a surface
-	ULONG64 copied_count;		// flips shown by the stepping-stone copy
-	ULONG64 failures;		// swaps that failed; showing stops after one
+	ULONG64 shown_count;		// flips the display was told to show
+	ULONG64 failures;		// shows that failed; showing stops after one
 	ULONG64 failures_before_power_up;	// of devices before the last power-up
 	volatile BOOLEAN powered;	// the adapter is in D0
 	ULONG shown_pid;
-	BOOLEAN efb_marked;
-	BOOLEAN copy_allowed;		// the stepping stone, only with FlipCopy 1
 	KTIMER timer;
 	KDPC dpc;
 	PEX_TIMER high_res_timer;	// one-shot, re-armed against next_due (flip.c)
-	LONGLONG next_due;		// the next vertical blank, in interrupt time (100 ns)
+	volatile LONGLONG next_due;	// also the scanline phase while the timer is idle
 	volatile LONG rate_reset;	// refresh rate changed; re-seed next_due on next tick
 	ULONG64 vsyncs_late;		// callbacks a period or more late
 	ULONG64 vsyncs_resynced;	// times the schedule was moved on
@@ -117,8 +113,8 @@ typedef struct _RUXNWDDM_FLIP {
 	HANDLE thread;
 	ULONG64 vsyncs;
 	volatile LONG64 flips;
-	volatile LONG immediate_pending;	// FlipImmediate requested swap from DIRQL
-	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when EVENT_SWAP_DONE fired
+	volatile LONG immediate_pending;	// FlipImmediate asked for a show from DIRQL
+	volatile LONG64 last_swap_done_it;	// KeQueryInterruptTime when the helper last answered a show
 } RUXNWDDM_FLIP;
 
 // GPU virtual page to guest page, for the few pages that hold fences.
@@ -168,7 +164,7 @@ typedef struct _RUXNWDDM_FULL_COUNTS {
 typedef struct _RUXNWDDM_BLT_DEST {
 	ULONG process;
 	ULONG64 src_token, dst_token;
-	UINT width, height, format;
+	UINT width, height, format, cpu_read;
 	int src_left, src_top, src_right, src_bottom;
 	int dst_left, dst_top, dst_right, dst_bottom;
 	ULONG64 presents;
@@ -185,6 +181,8 @@ typedef struct _RUXNWDDM_ALLOC_LIST {
 typedef struct _RUXNWDDM_BLT_DESTS {
 	KSPIN_LOCK lock;
 	RUXNWDDM_BLT_DEST dest[RUXNWDDM_BLT_DEST_COUNT];
+	struct ruxnwddm_mapping_sample mappings[RUXNWDDM_MAPPING_SAMPLES];
+	UINT mapping_count;
 	UINT next;			// the entry taken next when none matches
 	volatile LONG noted;		// blts noted, for the first few records
 	volatile LONG seen;		// blt presents seen, likewise
@@ -218,7 +216,6 @@ SIZE_T ruxnwddm_root_page_table_size(DXGKARG_GETROOTPAGETABLESIZE *args);
 NTSTATUS ruxnwddm_primary_map(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count, PMDL mdl, ULONG offset);
 void ruxnwddm_primary_unmap(RUXNWDDM_ALLOCATION *al, SIZE_T first, SIZE_T count);
 NTSTATUS ruxnwddm_primary_snapshot(RUXNWDDM_ALLOCATION *al, ULONG64 address);
-void ruxnwddm_free_pages_list(RUXNWDDM_ALLOCATION *al);
 
 // render.c
 NTSTATUS ruxnwddm_create_device(RUXNWDDM_ADAPTER *a, DXGKARG_CREATEDEVICE *args);

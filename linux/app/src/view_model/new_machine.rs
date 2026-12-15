@@ -97,6 +97,8 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
     DetailsVm {
         verdict_title: dialog.verdict.0.clone(),
         verdict_text: dialog.verdict.1.clone(),
+        system: None,
+        desktop: None,
         disc,
         image,
         play: (pick == Pick::Android).then_some(dialog.play),
@@ -124,6 +126,7 @@ fn details(dialog: &Dialog, pick: Pick) -> DetailsVm {
         },
         place: place_line(dialog),
         can_keep_place: !dialog.place.is_empty(),
+        show_all_settings: true,
         cards,
         driver: driver_row(dialog),
         account: kind.filter(|kind| *kind != Kind::Plain).map(|kind| AccountVm {

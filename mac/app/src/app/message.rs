@@ -24,6 +24,8 @@ pub enum AppMsg {
         kind: String,
         id: String,
     },
+    WindowVisible(bool),
+    Programs(String, Result<Vec<guesthouse_window_cells_core::App>, String>),
     Tick,
     Telemetry(TelemetrySnapshot),
     DriverInfo(HashMap<String, CachedDriverInfo>),
@@ -32,7 +34,11 @@ pub enum AppMsg {
     Thumbnails(Vec<(String, Vec<u8>)>),
     UpdateChecked(Result<Option<UpdateOffer>, String>),
     UpdateDownloaded(Result<PathBuf, String>),
+    /// A screen window ended by itself.
+    ScreenClosed(super::crash::ScreenClosed),
     QuitAfterFired,
+    /// Work run off the loop thread finished, or the window was asked to close meanwhile.
+    Work(crate::actions::work::Msg),
     JobFinished {
         label: String,
         machine: Option<String>,

@@ -29,8 +29,16 @@ jobs:
       # Ubuntu's sh is dash, as Proxmox VE's is.
       - name: Proxmox's check and the one line, on made-up hosts
         run: bash tests/proxmox/run.sh
+      - name: Proxmox render devices for unprivileged containers
+        run: python3 -IB tests/proxmox/lxc.py
       - name: Proxmox's setup, on made-up printed scripts
         run: bash tests/proxmox/setup-vm.sh
+      - name: Proxmox guest selection, VM profiles and Server media
+        run: |
+          sh tests/proxmox/guest-menu.sh
+          python3 -IB tests/proxmox/guest-profiles.py
+          python3 -IB tests/proxmox/server-media.py
+          sh tests/proxmox/guest-setup.sh
       - name: Proxmox's hookscript, against a stand-in QEMU
         run: bash tests/proxmox/hookscript.sh
       - name: The package page, against the docs
@@ -41,6 +49,8 @@ jobs:
         run: bash tests/packages/publish-repo.sh
       - name: The Proxmox nightly's plan, on made-up repositories
         run: bash tests/packages/proxmox-plan.sh
+      - name: Both Proxmox QEMU build plans and the private renderer checks
+        run: sh tests/packages/proxmox-private-virgl.sh
       - name: Guesthouse's packages in Proxmox's repository, on made-up repositories
         run: bash tests/packages/proxmox-set.sh
       - name: The guesthouse-pve package, built from this checkout's scripts

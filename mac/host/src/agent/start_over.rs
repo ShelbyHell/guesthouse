@@ -25,8 +25,12 @@ const FILES_TO_WIPE: [&str; 8] = [
 
 const DIRS_TO_WIPE: [&str; 3] = ["installer-boot", "snapshots", "answers"];
 
-const TRANSIENT_KEYS: [&str; 7] = [
+const TRANSIENT_KEYS: [&str; 11] = [
+    "disc",
+    "manual_linux",
     "installer",
+    "installer_driver",
+    "installer_language",
     "answer_disc",
     "installer_kernel",
     "installer_initrd",
@@ -120,19 +124,16 @@ fn reset_machine_json(folder: &Path, guest: Guest, cores: u32, memory_mb: u64) -
     for key in TRANSIENT_KEYS {
         object.remove(key);
     }
-    object.remove("option_rom");
+    // Keys older versions wrote for a choice of graphics device; a fresh install has none.
+    for key in ["option_rom", "graphics", "graphics_device", "default_graphics_device", "guest_graphics"] {
+        object.remove(key);
+    }
     object.insert("kind".into(), guest.machine_kind().into());
     object.insert("cores".into(), cores.into());
     object.insert("memory_mb".into(), memory_mb.into());
     object.insert("disk".into(), "disk.img".into());
     object.insert("firmware_code".into(), "code.fd".into());
     object.insert("firmware_vars".into(), "vars.fd".into());
-    object.insert("graphics".into(), "guarded".into());
-    if guest.machine_kind() == crate::launch::LINUX {
-        object.entry("guest_graphics".to_string()).or_insert_with(|| crate::guest_graphics::NEW_LINUX.into());
-    } else {
-        object.remove("guest_graphics");
-    }
     write_json(&path, &settings).map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))
 }
 
@@ -155,6 +156,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(folder.join(MACHINE_FILE)).unwrap()).unwrap();
         settings["start_with_pc"] = true.into();
         settings["installer"] = "/tmp/old.iso".into();
+        settings["manual_linux"] = true.into();
         write_json(&folder.join(MACHINE_FILE), &settings).unwrap();
         fs::write(folder.join("disk.img"), "old").unwrap();
         fs::create_dir_all(folder.join("snapshots")).unwrap();
@@ -171,6 +173,7 @@ mod tests {
         assert_eq!(updated["kind"], "linux");
         assert_eq!(updated["cores"], 2);
         assert!(updated.get("installer").is_none());
+        assert!(updated.get("manual_linux").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

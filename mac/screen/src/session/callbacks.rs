@@ -5,7 +5,7 @@ use super::*;
 use crate::ffi::gh_screen_presenter_update_slots;
 use std::sync::Weak;
 
-unsafe fn weak_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
+pub(super) unsafe fn weak_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
     if ctx.is_null() {
         return None;
     }
@@ -34,13 +34,33 @@ pub unsafe extern "C" fn cb_retry_attach(ctx: *mut c_void) {
     }
 }
 
+pub unsafe extern "C" fn cb_open_frames(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    s.open_frames();
+}
+
 pub unsafe extern "C" fn cb_sync_event_fetched(ctx: *mut c_void, handle: *mut c_void) {
-    if ctx.is_null() {
+    let mut request = unsafe { Box::from_raw(ctx as *mut SyncRequest) };
+    if handle.is_null() {
         return;
     }
-    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    request.handle = handle;
+    let queue = request.session.frames_queue;
+    unsafe { crate::ffi::dispatch_async_f(queue, Box::into_raw(request).cast(), cb_import_event) };
+}
+
+unsafe extern "C" fn cb_import_event(ctx: *mut c_void) {
+    let SyncRequest { session: s, connection, mut handle } =
+        *unsafe { Box::from_raw(ctx as *mut SyncRequest) };
+    if !s.stopping.load(Ordering::Acquire) {
+        s.frames.lock().unwrap().sync.import(connection, || {
+            // The shim consumes the retained handle even on a failed import.
+            unsafe { gh_screen_presenter_set_shared_event(s.ui, std::mem::take(&mut handle)) }
+        });
+        s.finish_upgrade();
+    }
     if !handle.is_null() {
-        unsafe { gh_screen_presenter_set_shared_event(s.ui, handle) };
+        unsafe { CFRelease(handle) };
     }
 }
 
@@ -49,8 +69,8 @@ pub unsafe extern "C" fn cb_metal_completed(ctx: *mut c_void, generation: u32, s
         return;
     }
     let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
-    let tok = FrameSlotToken { generation, slot, width: 0, height: 0 };
-    let rel = s.metal.0.lock().unwrap().gpu_slots.finish_gpu_read(tok);
+    let mut m = s.metal.0.lock().unwrap();
+    let rel = m.gpu_slots.finish_gpu_read_at(generation, slot);
     if let Some(r) = rel {
         s.release_slot(r.generation, r.slot);
     }
@@ -76,11 +96,30 @@ pub unsafe extern "C" fn cb_on_slots(
     let Some(s) = (unsafe { ref_session(ctx) }) else {
         return;
     };
+    if s.stopping.load(Ordering::Acquire) {
+        return;
+    }
     let slice = if count > 0 && !surfaces.is_null() {
         unsafe { std::slice::from_raw_parts(surfaces, count as usize) }
     } else {
         &[]
     };
+    // The second hello looks the service up again. Its first SLOTS must
+    // still name the same pool. If a replacement publisher (or a resize)
+    // raced us, start plain and fetch again before accepting any signal.
+    {
+        let mut f = s.frames.lock().unwrap();
+        if std::mem::take(&mut f.verify_slots) {
+            let surface_id =
+                |p: IOSurfaceRef| if p.is_null() { 0 } else { unsafe { crate::ffi::IOSurfaceGetID(p) } };
+            let old = f.slots.first().copied().map(surface_id);
+            if old.is_none() || old == Some(0) || old != slice.first().copied().map(surface_id) {
+                drop(f);
+                unsafe { cb_on_gone(ctx) };
+                return;
+            }
+        }
+    }
     let fmt_int =
         unsafe { gh_screen_presenter_update_slots(s.ui, generation, width, height, count, surfaces) };
     let fmt = match fmt_int {
@@ -118,12 +157,11 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
     let Some(s) = (unsafe { ref_session(ctx) }) else {
         return;
     };
-    if frame_ptr.is_null() {
+    if frame_ptr.is_null() || s.stopping.load(Ordering::Acquire) || *s.sub.lock().unwrap() == 0 {
         return;
     }
     let frame = unsafe { *frame_ptr };
     let mut extra_releases = Vec::new();
-    let mut need_wake = false;
     let mut first_showing = false;
 
     {
@@ -141,10 +179,22 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
             height: frame.height as i32,
         };
         let fmt = f.format;
-        let route = select_present_route(frame.signal_value, fmt);
+        if f.sync.upgrading {
+            f.skipped_count += 1;
+            drop(f);
+            s.release_slot(frame.generation, frame.slot);
+            return;
+        }
+        // A sync reader can still receive a completed frame (the initial
+        // replay, for example). Keep it on the pass across that transition.
+        let route = if f.sync.imported || s.use_metal.load(Ordering::Acquire) {
+            PresentRoute::MetalLayer
+        } else {
+            select_present_route(frame.signal_value, fmt)
+        };
 
         if route == PresentRoute::MetalLayer {
-            extra_releases.extend(f.ring.drain_all());
+            s.detach_layer(&mut f);
             let (superseded, start_drain, m_held) = {
                 let mut m = s.metal.0.lock().unwrap();
                 let (sup, drain) = m.mailbox.enqueue(PendingMetalFrame {
@@ -171,41 +221,73 @@ pub unsafe extern "C" fn cb_on_frame(ctx: *mut c_void, frame_ptr: *const RmfFram
                 s.metal.1.notify_one();
             }
         } else {
-            let outcome = f.ring.arrived(token, true);
+            // While occluded, leave the current contents alone. Keep only the
+            // latest completed replacement, including on an idle desktop.
+            let outcome = f.ring.arrived(token, s.visible.load(Ordering::Acquire));
             extra_releases.extend(outcome.release);
             if let Some(present) = outcome.present {
-                let surf = f.slots[present.slot as usize];
-                let surf_fmt = unsafe { gh_screen_detect_surface_format(surf) };
-                unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
+                first_showing = show_layer(s, &mut f, present);
                 let tb = f.timebase;
                 f.commit_latency.record(frame.host_time, unsafe { mach_absolute_time() }, tb);
-                f.shown_count += 1;
-                if !f.showing {
-                    f.showing = true;
-                    first_showing = true;
-                }
-                f.picture_size = Some((present.width, present.height));
-                need_wake = f.ring.has_leaving();
             } else if outcome.skipped {
                 f.skipped_count += 1;
             }
             let held = f.ring.held_count() + s.metal.0.lock().unwrap().gpu_slots.held_count();
             f.most_held = f.most_held.max(held);
+            f.ring.retire(false, Instant::now());
+            s.reap_layer(&mut f);
         }
     }
 
     for r in extra_releases {
         s.release_slot(r.generation, r.slot);
     }
-    if need_wake {
-        unsafe { gh_screen_ui_wake_display_link(s.ui) };
-    }
     if first_showing {
         on_became_showing(s);
     }
 }
 
+fn show_layer(s: &ScreenSession, f: &mut FrameState, present: FrameSlotToken) -> bool {
+    let surf = f.slots[present.slot as usize];
+    let surf_fmt = unsafe { gh_screen_detect_surface_format(surf) };
+    unsafe { gh_screen_presenter_present_layer(s.ui, surf, surf_fmt) };
+    f.shown_count += 1;
+    f.picture_size = Some((present.width, present.height));
+    !std::mem::replace(&mut f.showing, true)
+}
+
+pub unsafe extern "C" fn cb_visible(ctx: *mut c_void, visible: bool) {
+    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    s.visible.store(visible, Ordering::Release);
+    if visible && !s.stopping.load(Ordering::Acquire) {
+        unsafe {
+            crate::ffi::dispatch_async_f(s.frames_queue, Arc::into_raw(s).cast_mut().cast(), cb_resume_layer)
+        };
+    }
+}
+
+unsafe extern "C" fn cb_resume_layer(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    if s.stopping.load(Ordering::Acquire) || !s.visible.load(Ordering::Acquire) {
+        return;
+    }
+    let mut f = s.frames.lock().unwrap();
+    let (next, released) = f.ring.refresh();
+    debug_assert!(released.is_empty()); // retire() always took the previous contents
+    let Some(next) = next else { return };
+    let first = show_layer(&s, &mut f, next);
+    f.ring.retire(false, Instant::now());
+    s.reap_layer(&mut f);
+    drop(f);
+    if first {
+        on_became_showing(&s);
+    }
+}
+
 fn on_became_showing(s: &ScreenSession) {
+    if s.apps.load(Ordering::Acquire) {
+        return;
+    }
     s.refresh_ui();
     let (mut w, mut h, mut hz, mut scale) = (0.0, 0.0, 60, 2.0);
     unsafe { gh_screen_ui_query_view_metrics(s.ui, &mut w, &mut h, &mut hz, &mut scale) };
@@ -230,6 +312,9 @@ fn on_became_showing(s: &ScreenSession) {
 }
 
 fn send_settled_or_fixed(s: &ScreenSession, w: f64, h: f64, hz: i32, scale: f64) {
+    if s.apps.load(Ordering::Acquire) {
+        return;
+    }
     if w > 0.0 && h > 0.0 {
         *s.settled.lock().unwrap() = Some((w, h, hz, scale));
     }
@@ -281,7 +366,13 @@ fn clear_to_waiting(s: &ScreenSession) {
     }
     {
         let mut f = s.frames.lock().unwrap();
-        extra.extend(f.ring.drain_all());
+        // The reader is already gone. Its slots cannot be released to a new one.
+        f.ring.reset_for_new_generation();
+        for old in f.slots.drain(..) {
+            if !old.is_null() {
+                unsafe { CFRelease(old) };
+            }
+        }
         f.showing = false;
         f.picture_size = None;
     }
@@ -293,6 +384,7 @@ fn clear_to_waiting(s: &ScreenSession) {
         gh_screen_presenter_clear(s.ui);
     }
     s.close_sub();
+    s.reset_sync();
     s.refresh_ui();
 }
 
@@ -374,6 +466,11 @@ pub unsafe extern "C" fn cb_on_cursor_state(ctx: *mut c_void, _x: i32, _y: i32, 
     inp.update_cursor(s.ui, showing, pic);
 }
 
+// A held guest cannot take input. The window and its Continue button stay responsive.
+unsafe fn input_session(ctx: *mut c_void) -> Option<Arc<ScreenSession>> {
+    unsafe { weak_session(ctx) }.filter(|s| s.status.lock().unwrap().state != "paused")
+}
+
 pub unsafe extern "C" fn cb_mouse_move(
     ctx: *mut c_void,
     x: c_double,
@@ -381,7 +478,7 @@ pub unsafe extern "C" fn cb_mouse_move(
     vw: c_double,
     vh: c_double,
 ) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     let (showing, pic) = {
         let f = s.frames.lock().unwrap();
         (f.showing, f.picture_size)
@@ -398,13 +495,13 @@ pub unsafe extern "C" fn cb_mouse_move(
 }
 
 pub unsafe extern "C" fn cb_mouse_button(ctx: *mut c_void, btn: c_int, down: bool) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_button(btn, down);
     }
 }
 
 pub unsafe extern "C" fn cb_mouse_motion(ctx: *mut c_void, dx: c_double, dy: c_double) {
-    if let Some(s) = unsafe { weak_session(ctx) }
+    if let Some(s) = unsafe { input_session(ctx) }
         && let Some(conn) = s.input.lock().unwrap().conn.as_mut()
     {
         conn.motion(dx, dy);
@@ -418,19 +515,19 @@ pub unsafe extern "C" fn cb_scroll(
     precise: bool,
     gesture: u32,
 ) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_scroll(dx, dy, precise, gesture);
     }
 }
 
 pub unsafe extern "C" fn cb_key(ctx: *mut c_void, code: u16, down: bool, is_repeat: bool) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_key(code, down, is_repeat);
     }
 }
 
 pub unsafe extern "C" fn cb_flags_changed(ctx: *mut c_void, code: u16, flags: u64) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_flags_changed(s.ui, code, flags);
     }
 }
@@ -441,13 +538,13 @@ pub unsafe extern "C" fn cb_key_equivalent(
     flags: u64,
     key: *const c_char,
 ) -> bool {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return false };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return false };
     let k = if key.is_null() { "" } else { unsafe { CStr::from_ptr(key) }.to_str().unwrap_or("") };
     s.input.lock().unwrap().on_key_equivalent(code, flags, k)
 }
 
 pub unsafe extern "C" fn cb_capture_keyboard(ctx: *mut c_void) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().handle_capture(s.ui);
     }
 }
@@ -459,7 +556,7 @@ pub unsafe extern "C" fn cb_release_keyboard(ctx: *mut c_void, resigning: bool) 
 }
 
 pub unsafe extern "C" fn cb_toggle_pointer(ctx: *mut c_void) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     let mut inp = s.input.lock().unwrap();
     if inp.pointer_taken {
         inp.give_pointer_back(s.ui);
@@ -529,27 +626,72 @@ pub unsafe extern "C" fn cb_size_settled(
 }
 
 pub unsafe extern "C" fn cb_drop_files(ctx: *mut c_void, paths_json: *const c_char) {
-    let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    let Some(s) = (unsafe { input_session(ctx) }) else { return };
     if paths_json.is_null() {
         return;
     }
     let Ok(raw) = unsafe { CStr::from_ptr(paths_json) }.to_str() else { return };
-    let Ok(list) = serde_json::from_str::<Vec<String>>(raw) else { return };
-    let paths: Vec<PathBuf> = list.into_iter().map(PathBuf::from).collect();
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Selection {
+        Drop(Vec<PathBuf>),
+        Copy { clipboard: Vec<PathBuf>, change: i64 },
+    }
+    let Ok(selection) = serde_json::from_str::<Selection>(raw) else { return };
+    let (paths, copy) = match selection {
+        Selection::Drop(paths) => (paths, None),
+        Selection::Copy { clipboard, change } => (clipboard, Some(change)),
+    };
+    let mut input = s.input.lock().unwrap();
+    let windows = input.machine_kind == "windows";
+    let bridge = input.shared_clipboard(&s.machine.folder, s.machine.clipboard.as_deref());
+    let pending = windows && bridge.as_ref().is_some_and(|c| c.negotiating());
+    let job = bridge.and_then(|bridge| bridge.prepare(paths.clone(), copy));
+    drop(input);
+    if job.is_none() && copy.is_some() {
+        return;
+    }
     let sock = s.machine.guest_agent.as_deref().map(PathBuf::from);
-    let Some(sock_path) = sock else { return };
-
-    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr("Sending files to guest Desktop…").as_ptr()) };
+    let note = if pending {
+        "Connecting to Windows clipboard…"
+    } else if job.is_some() {
+        "Copying to Windows…"
+    } else {
+        "Sending files to guest Desktop…"
+    };
+    unsafe { gh_screen_ui_set_pointer_note(s.ui, cstr(note).as_ptr()) };
     let clone = Arc::clone(&s);
     thread::spawn(move || {
-        let msg = match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
-            Ok(report) => drop_summary(&report.sent, report.bytes),
-            Err(err) => err,
+        let msg = if pending {
+            "Clipboard is connecting. Drop the files again when ready.".into()
+        } else if let Some(send) = job {
+            send().unwrap_or_else(|e| e)
+        } else if let Some(sock_path) = sock {
+            match guesthouse_core::guest_files::send_files(&sock_path, &paths) {
+                Ok(report) => drop_summary(&report.sent, report.bytes),
+                Err(err) => err,
+            }
+        } else {
+            "Guest file transfer is unavailable".into()
         };
         unsafe { gh_screen_ui_set_pointer_note(clone.ui, cstr(&msg).as_ptr()) };
         thread::sleep(Duration::from_secs(4));
         unsafe { gh_screen_ui_set_pointer_note(clone.ui, std::ptr::null()) };
     });
+}
+
+pub unsafe extern "C" fn cb_detach_layer(ctx: *mut c_void) {
+    let Some(s) = (unsafe { ref_session(ctx) }) else { return };
+    s.detach_layer(&mut s.frames.lock().unwrap());
+}
+
+pub unsafe extern "C" fn cb_recheck_layer(ctx: *mut c_void) {
+    let s = unsafe { Arc::from_raw(ctx as *const ScreenSession) };
+    let mut f = s.frames.lock().unwrap();
+    f.recheck_pending = false;
+    s.reap_layer(&mut f);
+    drop(f);
+    s.finish_upgrade();
 }
 
 pub unsafe extern "C" fn cb_release_leaving(ctx: *mut c_void) {
@@ -561,17 +703,26 @@ pub unsafe extern "C" fn cb_release_leaving(ctx: *mut c_void) {
 }
 
 pub unsafe extern "C" fn cb_send_keys_index(ctx: *mut c_void, idx: c_int) {
-    if let Some(s) = unsafe { weak_session(ctx) } {
+    if let Some(s) = unsafe { input_session(ctx) } {
         s.input.lock().unwrap().on_send_keys_index(idx);
+    }
+}
+
+pub unsafe extern "C" fn cb_continue_machine(ctx: *mut c_void) {
+    if let Some(s) = unsafe { weak_session(ctx) } {
+        ask_power(s, "continue");
     }
 }
 
 pub unsafe extern "C" fn cb_shut_down(ctx: *mut c_void) {
     let Some(s) = (unsafe { weak_session(ctx) }) else { return };
+    ask_power(s, "shutdown");
+}
+
+fn ask_power(s: Arc<ScreenSession>, op: &'static str) {
     let id = s.machine.id.clone();
     thread::spawn(move || {
-        let reply =
-            s.agent.ask(serde_json::json!({ "op": "shutdown", "machine": id }), Duration::from_secs(5));
+        let reply = s.agent.ask(serde_json::json!({ "op": op, "machine": id }), Duration::from_secs(5));
         if let Some(err) = reply.get("error").and_then(serde_json::Value::as_str) {
             unsafe { gh_screen_ui_alert(s.ui, cstr("Could Not Do That").as_ptr(), cstr(err).as_ptr()) };
         }

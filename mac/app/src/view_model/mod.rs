@@ -19,13 +19,13 @@ use crate::app::App;
 use crate::app::palette::{PaletteInput, build_palette};
 use crate::shell::prefs::{AppSurface, AppThemeMode};
 
-/// The 7 unified tabs on macOS (`placement::PLACEMENT` minus `TabId::Apps`).
-pub fn tabs() -> Vec<TabId> {
-    guesthouse_ui::areas::placement::tabs().into_iter().filter(|t| *t != TabId::Apps).collect()
+pub fn tabs(app: &App) -> Vec<TabId> {
+    let windows = app.current().is_some_and(|e| e.machine.kind == guesthouse_core::launch::WINDOWS);
+    guesthouse_ui::areas::placement::tabs().into_iter().filter(|t| windows || *t != TabId::Apps).collect()
 }
 
 pub fn keep_to_offered_tabs(app: &mut App) {
-    if !tabs().contains(&app.tab) {
+    if !tabs(app).contains(&app.tab) {
         app.tab = TabId::Overview;
     }
 }
@@ -52,14 +52,12 @@ pub fn build(app: &App) -> AppModel {
         AppSurface::Solid => BackdropMode::Solid,
     };
 
-    let pal_machines: Vec<(String, String, bool)> =
-        app.machines.iter().map(|m| (m.machine.id.clone(), m.machine.name.clone(), m.is_running())).collect();
-    let active = app.current().map(|m| (m.machine.id.as_str(), m.machine.name.as_str(), m.is_running()));
+    let active = app.current().and_then(|current| machines.iter().find(|m| m.id == current.machine.id));
     let palette = build_palette(PaletteInput {
         query: &app.palette_query,
         open: app.palette_open,
         selected: app.palette_selected,
-        machines: &pal_machines,
+        machines: &machines,
         active_machine: active,
     });
 
@@ -113,7 +111,7 @@ pub fn build(app: &App) -> AppModel {
         dialog: app.dialog.clone(),
         should_close: app.closing.load(std::sync::atomic::Ordering::Relaxed),
         host: HostText::macos(),
-        tabs: Some(tabs()),
+        tabs: Some(tabs(app)),
         path_request: app.path.as_ref().map(|(req, _)| req.clone()),
         areas_only: true,
         ..AppModel::default()

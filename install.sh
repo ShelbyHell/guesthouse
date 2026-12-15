@@ -12,9 +12,9 @@
 set -eu
 
 # A release sets these three, last of all, once its files are up. Until the first one they're empty.
-RELEASE_VERSION="0.19.2"
-PAYLOAD_SHA256="5e7be59864316064599eb4410d858753d76ac8f2e8ded90bddbaa296f1e9cd09"
-SOURCE_SHA256="584628fc6f902880c7215f588c8183917f80dd6b65b41d230352ba15f93ad97d"
+RELEASE_VERSION="0.20.1"
+PAYLOAD_SHA256="95b26891422562a6aa581a0e503b065396e201cbe0970fc861f484bced9f0973"
+SOURCE_SHA256="f5288c4346c339e2b363bcfd8c098c7d375bba68af0f49093387fe2d73d4d293"
 
 REPO_URL=https://github.com/ruxnlabs/guesthouse
 DISCORD_URL=https://discord.gg/rN3VARayZV
@@ -321,6 +321,9 @@ list_running() {
         [ "${folder#/proc/}" != "$FROM_APP" ] || continue
         program=$(readlink "$folder/exe" 2>/dev/null) ||
             program=$(tr '\0' '\n' 2>/dev/null <"$folder/cmdline" | head -n 1)
+        # ruxn-mcp is the server an agent starts for itself: it runs no VM, and the agent's program keeps
+        # it open, so counting it would stop every update while an agent is connected.
+        [ "${program##*/}" != ruxn-mcp ] || continue
         case $program in
             "$real_root"/* | "$LIB_ROOT"/*) say "${folder#/proc/} ${program##*/}" ;;
         esac
@@ -1518,14 +1521,13 @@ main_macos() {
     say ""
     say "Guesthouse macOS Nightly plan:"
     say "  Version:  $mac_version ($mac_date, commit $mac_commit)"
-    [ -z "$mac_min_os" ] || say "  macOS:    $mac_min_os or compatible guarded build"
+    [ -z "$mac_min_os" ] || say "  macOS:    $mac_min_os or later"
     say "  Archive:  $mac_file (SHA-256 verified)"
     say "  Target:   $dest"
     if [ -n "$installed_ver" ]; then
         say "  Replace:  existing $installed_ver"
     fi
-    say "  Note:     Apple silicon preview using undeclared ParavirtualizedGraphics APIs;"
-    say "            macOS OS updates may break it. Guest driver packages aren't bundled yet."
+    say "  Note:     Apple silicon preview. Guest driver packages aren't bundled yet."
 
     if [ "$DRY_RUN" = yes ]; then
         say ""

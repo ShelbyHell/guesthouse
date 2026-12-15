@@ -166,6 +166,7 @@ pub fn act(app: &mut App, action: NetworkAction) {
             save(app, &id, "remove forward", move |context, machine| remove_forward(context, machine, &item));
         }
         NetworkAction::ToggleService(n) => toggle_service(app, &machine, n),
+        NetworkAction::ToggleLargeMtu => {}
         NetworkAction::ToggleClipboard => {
             app.change_machine(&id, "clipboard", |machine| machine.clipboard = !machine.clipboard);
         }
@@ -187,6 +188,7 @@ pub fn act(app: &mut App, action: NetworkAction) {
                 machine.share_read_only = !machine.share_read_only
             });
         }
+        NetworkAction::ToggleVirtioFs | NetworkAction::ToggleProjectFiles => {}
         NetworkAction::ToggleMcp => {
             app.change_machine(&id, "mcp", |machine| machine.allow_mcp = !machine.allow_mcp);
         }

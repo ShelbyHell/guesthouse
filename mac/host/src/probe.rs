@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Asking a program what it can do before it is trusted with a machine: a graphics process
-//! with no frame export would start a machine with no screen, and a QEMU without `pvg-fwd`
+//! Asking a program what it can do before it is trusted with a machine: a QEMU without `pvg-fwd`
 //! would fail with a message nobody can act on. Each check runs the program for a moment with
 //! a harmless argument and reads what it says.
 
@@ -64,6 +63,7 @@ pub(crate) fn run_briefly(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -
         .ok()?;
     let readers = [reader_of(child.stdout.take()?), reader_of(child.stderr.take()?)];
     let deadline = Instant::now() + ANSWER_WAIT;
+    let mut exit = crate::watch::Watch::exit(child.id() as i32).ok();
     let status = loop {
         if let Some(status) = child.try_wait().ok()? {
             break status;
@@ -73,7 +73,12 @@ pub(crate) fn run_briefly(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(watch) = exit.take() {
+            let _ = watch.wait(left);
+        } else {
+            std::thread::sleep(left.min(Duration::from_millis(20)));
+        }
     };
     let [stdout, stderr] =
         readers.map(|reader| reader.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok());
@@ -91,15 +96,18 @@ fn reader_of(mut pipe: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<
     receiver
 }
 
-/// Whether the graphics process can publish its frames (`--frames`). The stock build answers
-/// an option it does not know with a usage line that has no `--frames`, which says so.
-pub fn pvg_host_publishes_frames(program: &Path) -> bool {
-    cached(program, "frames", || say(program, &["--help"]).is_some_and(|text| text.contains("--frames")))
-}
-
 /// Whether QEMU has a device called `device`, from its own list (`-device help`).
 pub fn qemu_has_device(program: &Path, device: &str) -> bool {
     cached(program, device, || say(program, &["-device", "help"]).is_some_and(|text| text.contains(device)))
+}
+
+/// Older file devices may lack either the writable or the project property.
+pub fn qemu_has_virtiofs_property(program: &Path, property: &str) -> bool {
+    cached(program, &format!("guesthouse-fs-pci {property}"), || {
+        say(program, &["-device", "guesthouse-fs-pci,help"]).is_some_and(|text| {
+            text.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.trim() == property))
+        })
+    })
 }
 
 /// Whether QEMU's `pvg-fwd` can be made with Kosmodrom's part alone, from the device's own list of
@@ -115,10 +123,27 @@ pub fn qemu_has_virtfs(program: &Path) -> bool {
     qemu_has_device(program, "virtio-9p-pci")
 }
 
+/// Older QEMU builds only forward to a command or a single shared chardev.
+/// Probe both ends so an older helper can still serve one connection on stdio.
+pub(crate) fn webdav_socket(qemu: &Path, helper: &Path) -> bool {
+    cached(qemu, "guestfwd unix-connect", || {
+        say(qemu, &["-help"]).is_some_and(|text| text.contains("guestfwd=tcp:server:port-unix-connect:path"))
+    }) && cached(helper, "share socket", || {
+        say(helper, &["--help"]).is_some_and(|text| text.contains("guesthouse-share --socket"))
+    })
+}
+
 /// Whether QEMU supports network backend `backend` from `-netdev help`.
 pub fn qemu_has_netdev(program: &Path, backend: &str) -> bool {
     cached(program, &format!("netdev {backend}"), || {
         say(program, &["-netdev", "help"]).is_some_and(|text| text.lines().any(|line| line.trim() == backend))
+    })
+}
+
+/// Only the user backend's own help counts. Other backends also have an MTU.
+pub fn qemu_has_user_mtu(program: &Path) -> bool {
+    cached(program, "netdev user mtu", || {
+        say(program, &["-help"]).is_some_and(|text| text.contains("-netdev user,id=str[,mtu=bytes]"))
     })
 }
 
@@ -182,6 +207,8 @@ fn parse_status(line: &str) -> serde_json::Value {
             numbers.insert(pair[0].to_string(), n.into());
         } else if let Ok(flag) = pair[1].parse::<bool>() {
             numbers.insert(pair[0].to_string(), flag.into());
+        } else if pair[0] == "kosm" && matches!(pair[1], "on" | "off") {
+            numbers.insert("kosm".into(), (pair[1] == "on").into());
         } else if pair[0] == "picture" {
             numbers.insert("picture".into(), pair[1].into());
         }
@@ -202,23 +229,23 @@ mod tests {
     }
 
     #[test]
-    fn a_graphics_process_without_frames_is_told_by_its_usage_line() {
-        let with = script("with", r#"echo "usage: x --socket P [--frames NAME]" >&2; exit 1"#);
-        let without = script("without", r#"echo "usage: x --socket P [--window]" >&2; exit 1"#);
-        assert!(pvg_host_publishes_frames(&with));
-        assert!(!pvg_host_publishes_frames(&without));
-        assert!(!pvg_host_publishes_frames(Path::new("/no/such/program")));
-        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
-    }
-
-    #[test]
     fn a_qemu_is_asked_for_its_devices() {
         let has = script("has", r#"printf 'Misc devices:\nname "pvg-fwd", bus PCI\n'"#);
-        let hasnt = script("hasnt", r#"printf 'Misc devices:\nname "apple-gfx-pci"\n'"#);
+        let hasnt = script("hasnt", r#"printf 'Misc devices:\nname "virtio-gpu-pci"\n'"#);
         assert!(qemu_has_device(&has, "pvg-fwd"));
         assert!(!qemu_has_device(&hasnt, "pvg-fwd"));
         assert!(!qemu_has_virtfs(&hasnt));
         let _ = (std::fs::remove_file(has), std::fs::remove_file(hasnt));
+    }
+
+    #[test]
+    fn a_qemu_is_asked_whether_pvg_fwd_makes_kosmodroms_device() {
+        let knows = script("kosm", r#"printf 'pvg-fwd options:\n  kosm-only=<bool>\n  socket=<str>\n'"#);
+        let doesnt = script("nokosm", r#"printf 'pvg-fwd options:\n  socket=<str>\n'"#);
+        assert!(qemu_has_kosm_only(&knows));
+        assert!(!qemu_has_kosm_only(&doesnt));
+        assert!(!qemu_has_kosm_only(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(knows), std::fs::remove_file(doesnt));
     }
 
     #[test]
@@ -231,6 +258,17 @@ mod tests {
         assert!(!qemu_has_audio(&plays, "audio"));
         assert!(!qemu_has_audio(Path::new("/no/such/program"), "coreaudio"));
         let _ = (std::fs::remove_file(plays), std::fs::remove_file(silent));
+    }
+
+    #[test]
+    fn only_a_user_network_mtu_enables_large_mtu() {
+        let with = script("mtu", r#"echo '-netdev user,id=str[,mtu=bytes][,ipv4=on|off]'"#);
+        let without =
+            script("nomtu", r#"echo '-netdev passt,id=str[,mtu=bytes]'; echo '-netdev user,id=str'"#);
+        assert!(qemu_has_user_mtu(&with));
+        assert!(!qemu_has_user_mtu(&without));
+        assert!(!qemu_has_user_mtu(Path::new("/no/such/program")));
+        let _ = (std::fs::remove_file(with), std::fs::remove_file(without));
     }
 
     #[test]
@@ -270,6 +308,10 @@ mod tests {
         assert_eq!(status["picture"], "1024x768");
         assert_eq!(status["spoiled"], false);
         assert_eq!(parse_status("ok spoiled true")["spoiled"], true);
+        let desktop = parse_status("ok published 10 kosm on shown 42 cursor 5");
+        assert_eq!(desktop["kosm"], true);
+        assert_eq!(desktop["shown"], 42);
+        assert_eq!(parse_status("ok kosm off shown 42")["kosm"], false);
     }
 
     #[test]
@@ -286,7 +328,7 @@ mod tests {
     fn a_program_that_never_answers_is_given_up_on() {
         let slow = script("slow", "sleep 30");
         let started = Instant::now();
-        assert!(!pvg_host_publishes_frames(&slow));
+        assert!(!qemu_has_device(&slow, "pvg-fwd"));
         assert!(started.elapsed() < ANSWER_WAIT + Duration::from_secs(2));
         let _ = std::fs::remove_file(slow);
     }

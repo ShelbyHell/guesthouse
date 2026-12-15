@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 #
-# Writes stubs.c: every function of DXMT's winemetal.h that winemetal over
-# ruxnpvg (winemetal_pvg.c and the wm_*.c beside it) does not define, as a function that logs its name the first time and
-# returns zero (no object, false, or nothing), so that a run shows what DXMT
-# calls beyond the slice.
+# Writes stubs.c: every function of DXMT's winemetal.h that our winemetal
+# (winemetal_pvg.c and the wm_*.c beside it) does not define, as a function
+# that logs its name the first time and returns zero (no object, false, or
+# nothing), so that a run shows what DXMT calls beyond them.
 #
 # Usage: gen_stubs.py WINEMETAL_H OUT_C SOURCE...
 
@@ -49,7 +49,7 @@ def main():
         lines.append(decl)
         lines.append('{')
         lines.append('\tstatic LONG once;')
-        lines.append('\tif (!InterlockedExchange(&once, 1))')
+        lines.append('\tif (wm_first_call(&once))')
         lines.append('\t\tpvg_log("STUB: %s (not answered: fails)", "' + name + '");')
         if ret == 'void':
             pass

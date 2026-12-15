@@ -2,7 +2,7 @@
 //! Exporting a stopped machine to a portable `.guesthouse` archive and importing one back, using
 //! the shared streaming format in `guesthouse-carry-core`.
 
-use crate::create::{self, CODE_FILE, DISK_FILE, ROM_FILE, VARS_FILE};
+use crate::create::{self, CODE_FILE, DISK_FILE, VARS_FILE};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE};
 use guesthouse_carry_core::{Reader, Writer};
@@ -19,6 +19,9 @@ const DROP_KEYS: &[&str] = &[
     "disk_folder",
     "shared_folder",
     "shared_folder_read_only",
+    "shared_folder_virtiofs",
+    "shared_folder_virtiofs_write",
+    "shared_folder_virtiofs_project",
     "allow_remote_view",
     "remote_port",
     "start_with_pc",
@@ -28,6 +31,8 @@ const DROP_KEYS: &[&str] = &[
     "installer_command_line",
     "answer_disc",
     "stick",
+    // A key older versions wrote; its file is not carried.
+    "option_rom",
 ];
 
 /// Exports stopped machine `id` into a `.guesthouse` archive at `destination`.
@@ -53,12 +58,7 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
         serde_json::from_str(&raw).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
 
     let extra_sources = extra_disk_sources(&settings, machine_folder)?;
-    sanitize_settings(
-        &mut settings,
-        launch.firmware_code.is_file(),
-        launch.option_rom.as_ref().is_some_and(|p| p.is_file()),
-        &extra_sources,
-    )?;
+    sanitize_settings(&mut settings, launch.firmware_code.is_file(), &extra_sources)?;
     let settings_bytes =
         serde_json::to_vec_pretty(&settings).map_err(|e| format!("Cannot encode {MACHINE_FILE}: {e}"))?;
 
@@ -79,9 +79,6 @@ pub fn export(machines: &Path, id: &str, destination: &Path) -> Result<(), Strin
         stream_file(&mut writer, VARS_FILE, &launch.firmware_vars)?;
         if launch.firmware_code.is_file() {
             stream_file(&mut writer, CODE_FILE, &launch.firmware_code)?;
-        }
-        if let Some(rom) = launch.option_rom.as_ref().filter(|p| p.is_file()) {
-            stream_file(&mut writer, ROM_FILE, rom)?;
         }
         for (name, path) in &extra_sources {
             stream_file(&mut writer, name, path)?;
@@ -264,7 +261,6 @@ fn extra_disk_sources(settings: &serde_json::Value, folder: &Path) -> Result<Vec
 fn sanitize_settings(
     settings: &mut serde_json::Value,
     has_code: bool,
-    has_rom: bool,
     extra_names: &[(String, PathBuf)],
 ) -> Result<(), String> {
     let Some(map) = settings.as_object_mut() else {
@@ -276,11 +272,6 @@ fn sanitize_settings(
         map.insert("firmware_code".into(), CODE_FILE.into());
     } else {
         map.remove("firmware_code");
-    }
-    if has_rom {
-        map.insert("option_rom".into(), ROM_FILE.into());
-    } else {
-        map.remove("option_rom");
     }
     if let Some(serde_json::Value::Array(disks)) = map.get_mut("extra_disks") {
         for (disk, (archive_name, _)) in disks.iter_mut().zip(extra_names.iter()) {
@@ -328,7 +319,7 @@ fn prepare_imported_settings(
     }
     let extra_names: Vec<(String, PathBuf)> =
         extra_paths.into_iter().map(|(rel, _)| (rel.clone(), staging.join(rel))).collect();
-    sanitize_settings(settings, true, staging.join(ROM_FILE).is_file(), &extra_names)?;
+    sanitize_settings(settings, true, &extra_names)?;
     settings["name"] = chosen_name.into();
     // Drop host-local network MAC collision if another machine already claims it.
     if let Some(mac) = settings.get("network").and_then(|n| n.get("mac")).and_then(|m| m.as_str())
@@ -393,7 +384,9 @@ mod tests {
                 "disk": DISK_FILE,
                 "firmware_code": CODE_FILE,
                 "firmware_vars": VARS_FILE,
-                "shared_folder": "/Users/test/Desktop",
+                "shared_folder": machines.join("Shared"),
+                "shared_folder_virtiofs_write": {"path": machines.join("Shared"), "device": 1, "inode": 2},
+                "shared_folder_virtiofs_project": {"path": machines.join("Shared"), "device": 1, "inode": 2},
                 "allow_remote_view": true,
                 "remote_port": 5955,
                 "network": { "mode": "bridged", "bridge_interface": "en0", "mac": "52:54:00:aa:bb:cc" }
@@ -426,6 +419,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(raw["network"]["mode"], "nat");
+        assert!(raw.get("shared_folder_virtiofs_write").is_none());
+        assert!(raw.get("shared_folder_virtiofs_project").is_none());
         assert!(raw["network"]["bridge_interface"].is_null());
         assert_ne!(raw["network"]["mac"].as_str(), Some("52:54:00:aa:bb:cc"));
     }

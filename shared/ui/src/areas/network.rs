@@ -67,6 +67,14 @@ pub struct NetworkVm {
     pub dns: Option<EntryVm>,
     /// The bridge, for Bridged.
     pub bridge: Option<BridgeVm>,
+    /// A Linux guest's link to QEMU on a Mac.
+    pub large_mtu: Option<LargeMtuVm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LargeMtuVm {
+    pub on: bool,
+    pub unavailable: Option<String>,
 }
 
 /// A list to choose one of.
@@ -143,6 +151,15 @@ pub struct SharingVm {
     pub has_folder: bool,
     pub read_only: bool,
     pub can_edit: bool,
+    pub virtiofs: Option<VirtioFsVm>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirtioFsVm {
+    pub on: bool,
+    pub can_toggle: bool,
+    /// Only offered for an existing Linux VirtIO-FS share.
+    pub project_files: Option<bool>,
 }
 
 /// The AI / MCP group (GTK `settings/mcp.rs`).
@@ -191,6 +208,7 @@ pub enum NetworkAction {
     /// Show or hide what to do about the bridge.
     BridgeHelp,
     TogglePasst,
+    ToggleLargeMtu,
     /// A new MAC address no other machine has.
     NewMac,
     StartAddingForward,
@@ -205,6 +223,8 @@ pub enum NetworkAction {
     ChooseFolder,
     ClearFolder,
     ToggleReadOnly,
+    ToggleVirtioFs,
+    ToggleProjectFiles,
     ToggleMcp,
     RemoteView(RemoteViewAction),
 }

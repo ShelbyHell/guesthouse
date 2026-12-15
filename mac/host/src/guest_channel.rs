@@ -3,7 +3,7 @@
 //!
 //! No TCP or UDP ports are opened for guest management: QEMU exposes the virtio-serial port as an
 //! owner-only Unix domain socket inside the machine's run folder. Each request is one JSON object
-//! line and returns one JSON object line.
+//! line and returns one JSON object line. A helper can advertise a multi-request file transfer.
 
 pub mod scripts;
 
@@ -13,19 +13,47 @@ use serde_json::{Value, json};
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LINE_CAP: usize = 512 * 1024;
 const TOTAL_LOG_CAP: usize = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PORT_NAME: &str = "com.ruxn.guesthouse.agent";
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Linux helper 4 advertises persistent file drops.
+pub const HELPER_VERSION: u64 = 4;
+/// Windows helper 3 flushes the guest's disks before a running snapshot (`sync`).
+pub const WINDOWS_HELPER_VERSION: u64 = 3;
+/// One deadline covers detection, scheduling and confirmation after resume.
+pub(crate) const WINDOWS_UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The first probe waits three seconds, subsequent ones at least one second.
+pub(crate) const MAX_RESTART_PROBES: usize = WINDOWS_UPDATE_TIMEOUT.as_secs() as usize - 2;
+// Two earlier clock retries and one apply_lean reply can also be queued.
+const MAX_LATE_REPLIES: usize = MAX_RESTART_PROBES + 3;
+/// The first helper version that sets the clock.
+pub const CLOCK_HELPER: u64 = 2;
+/// The version the machine's helper last said, beside `driver-version.txt`.
+const HELPER_FILE: &str = "helper-version.txt";
 
 /// Reply to an `op: "hello"` guest-agent query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloReply {
     pub guest: String,
     pub driver_version: Option<String>,
+    /// The helper's own version; helpers before version 2 said 1.
+    pub helper_version: Option<u64>,
+}
+
+/// The helper version the machine last reported.
+pub fn reported_helper(machine_folder: &Path) -> Option<u64> {
+    std::fs::read_to_string(machine_folder.join(HELPER_FILE)).ok()?.trim().parse().ok()
+}
+
+/// Keeps the helper version the machine reported, when it changed.
+pub fn record_helper(machine_folder: &Path, version: u64) {
+    if reported_helper(machine_folder) != Some(version) {
+        let _ = std::fs::write(machine_folder.join(HELPER_FILE), format!("{version}\n"));
+    }
 }
 
 /// Path to machine `id`'s guest agent Unix socket in its run folder.
@@ -36,32 +64,94 @@ pub fn socket_path(machines: &Path, id: &str) -> PathBuf {
 /// Sends one JSON-RPC request line to `socket` and waits up to `timeout` for a valid `"ok": true`
 /// JSON response line.
 pub fn call(socket: &Path, request: &Value, timeout: Duration) -> Result<Value, String> {
+    exchange(&mut connect(socket, timeout)?, request)
+}
+
+/// Keep the port for a short conversation when a second request depends on the first.
+pub(crate) fn connect(socket: &Path, timeout: Duration) -> Result<BufReader<UnixStream>, String> {
     if !socket.exists() {
         return Err("The guest channel is not ready (machine may be stopped or pre-Phase 4).".into());
     }
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
+    let stream = UnixStream::connect(socket).map_err(|e| format!("Could not reach the guest agent: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout.max(CONNECT_TIMEOUT)));
     let _ = stream.set_write_timeout(Some(RPC_TIMEOUT));
+    Ok(BufReader::new(stream))
+}
 
-    let payload = format!("{}\n", serde_json::to_string(request).map_err(|e| e.to_string())?);
-    stream
-        .write_all(payload.as_bytes())
-        .map_err(|e| format!("Could not send request to guest agent: {e}"))?;
-    let _ = stream.flush();
-
-    let mut reader = BufReader::new(stream);
-    let line = read_capped_line(&mut reader, LINE_CAP)
-        .map_err(|e| format!("Guest agent response failed: {e}"))?
-        .ok_or_else(|| "Guest agent closed the connection without answering.".to_owned())?;
-    let reply: Value =
-        serde_json::from_str(line.trim()).map_err(|_| "Guest agent sent a malformed reply.".to_owned())?;
+pub(crate) fn exchange(reader: &mut BufReader<UnixStream>, request: &Value) -> Result<Value, String> {
+    let reply = ask(reader, request, false).map_err(|e| e.to_string())?;
     if reply.get("ok").and_then(Value::as_bool) != Some(true) {
         let reason =
             reply.get("error").and_then(Value::as_str).unwrap_or("The guest agent refused the request.");
         return Err(reason.to_owned());
     }
     Ok(reply)
+}
+
+pub(crate) fn clock_hello(reader: &mut BufReader<UnixStream>, confirming: bool) -> std::io::Result<Value> {
+    ask(reader, &json!({"op":"hello","clock":true}), confirming)
+}
+
+/// The serial port outlives each socket connection. Discard delayed snapshot replies
+/// without issuing another request or granting each stale line a fresh timeout.
+fn ask(reader: &mut BufReader<UnixStream>, request: &Value, confirming: bool) -> std::io::Result<Value> {
+    use std::io::Error;
+    let stream = reader.get_mut();
+    let payload = format!("{}\n", serde_json::to_string(request)?);
+    stream
+        .write_all(payload.as_bytes())
+        .map_err(|e| Error::other(format!("Could not send request to guest agent: {e}")))?;
+    let _ = stream.flush();
+    let timeout = stream.read_timeout()?;
+    let started = Instant::now();
+    let mut skipped = false;
+    let mut late_replies = 0;
+    loop {
+        let line = read_capped_line(reader, LINE_CAP)
+            .map_err(|e| Error::new(e.kind(), format!("Guest agent response failed: {e}")))?
+            .ok_or_else(|| Error::other("Guest agent closed the connection without answering."))?;
+        let reply: Value =
+            serde_json::from_str(&line).map_err(|_| Error::other("Guest agent sent a malformed reply."))?;
+        // A helper predating tagged sync replies may leave a bare success before hello.
+        // Real hello replies, even version 1, identify the guest.
+        let bare = request["op"] == "hello" && reply == json!({"ok": true});
+        // A probe that timed out during the Windows task restart can arrive
+        // before the acknowledgement. Keep the same request and deadline.
+        let late_clock = request["op"] == "confirm_helper"
+            && reply["ok"] == true
+            && reply["confirmed"].is_null()
+            && reply["guest"] == "windows"
+            && reply["version"] == WINDOWS_HELPER_VERSION
+            && reply["clock_ms"].as_u64().is_some();
+        // The retiring process can still answer apply_lean or an earlier hello.
+        // Dropping the reader here would also discard the new clock behind it.
+        // A normal clock probe must still see version 1 to offer the upgrade.
+        let retiring = confirming
+            && reply["ok"] == true
+            && (reply.get("output").is_some() || (reply["guest"] == "windows" && reply["version"] == 1));
+        if late_clock || retiring {
+            late_replies += 1;
+            if late_replies > MAX_LATE_REPLIES {
+                return Err(Error::other("Too many late Windows helper replies."));
+            }
+        }
+        if !bare
+            && !late_clock
+            && !retiring
+            && (reply.get("sync_id").is_none() || reply["sync_id"] == request["sync_id"])
+        {
+            if skipped {
+                reader.get_ref().set_read_timeout(timeout)?;
+            }
+            return Ok(reply);
+        }
+        skipped = true;
+        let left = timeout
+            .and_then(|limit| limit.checked_sub(started.elapsed()))
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| Error::other("Guest agent response timed out."))?;
+        reader.get_ref().set_read_timeout(Some(left))?;
+    }
 }
 
 /// Queries the guest agent `"hello"` endpoint with `timeout` and returns its OS and reported
@@ -76,7 +166,8 @@ pub fn hello_with_timeout(socket: &Path, timeout: Duration) -> Result<HelloReply
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Ok(HelloReply { guest, driver_version })
+    let helper_version = reply.get("version").and_then(Value::as_u64);
+    Ok(HelloReply { guest, driver_version, helper_version })
 }
 
 /// Queries the guest agent `"hello"` endpoint using `RPC_TIMEOUT`.
@@ -103,6 +194,9 @@ pub fn sync_driver_version_with_timeout(
     {
         let _ = driver_version::record_reported(machine_folder, &normalized);
     }
+    if let Some(version) = reply.helper_version {
+        record_helper(machine_folder, version);
+    }
     Ok(reply)
 }
 
@@ -111,6 +205,23 @@ pub fn ping_and_sync(machines: &Path, id: &str) -> Result<HelloReply, String> {
     let machine = store::find(machines, id)?;
     let socket = socket_path(machines, id);
     sync_driver_version_with_timeout(&socket, Path::new(&machine.folder), RPC_TIMEOUT)
+}
+
+/// What a problem report asks a Windows guest: `guest/windows/report.ps1`, the script every host
+/// has its guest run, whose answer `guesthouse_report_core::guest_answer` takes apart.
+pub const REPORT_SCRIPT: &str = include_str!("../../../guest/windows/report.ps1");
+/// Long enough for the event log on a slow guest, short enough not to hold up a report for long.
+pub const REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Has the guest run the report script and returns what it said. An agent installed before it knew
+/// the request answers that it doesn't, which `collect_logs` is then for.
+pub fn run_report(socket: &Path) -> Result<String, String> {
+    let reply = call(socket, &json!({ "op": "report", "script": REPORT_SCRIPT }), REPORT_TIMEOUT)?;
+    reply
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "The guest agent's report had no text.".to_owned())
 }
 
 /// Fetches recent guest-side logs for bug reports, keeping filenames safe and total bytes bounded.
@@ -179,6 +290,38 @@ mod tests {
     }
 
     #[test]
+    fn more_replies_than_the_restart_can_queue_abort_the_probe() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(host);
+        let old = json!({"ok":true,"guest":"windows","version":1});
+        for _ in 0..=MAX_LATE_REPLIES {
+            writeln!(guest, "{old}").unwrap();
+        }
+        let error = clock_hello(&mut reader, true).unwrap_err();
+        assert_eq!(error.to_string(), "Too many late Windows helper replies.");
+    }
+
+    #[test]
+    fn late_flush_replies_do_not_shift_the_clock_or_the_next_request() {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut reader = BufReader::new(host);
+        for stale in [json!({"ok": true}), json!({"ok": false, "sync_id": 7, "error": "late"})] {
+            writeln!(guest, "{stale}").unwrap();
+            writeln!(guest, "{}", json!({"ok": true, "guest": "windows", "clock_ms": 42})).unwrap();
+            let hello = clock_hello(&mut reader, false).unwrap();
+            assert_eq!(hello["clock_ms"], 42);
+        }
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 8})).unwrap();
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 9})).unwrap();
+        assert_eq!(exchange(&mut reader, &json!({"op":"sync","sync_id":9})).unwrap()["sync_id"], 9);
+        writeln!(guest, "{}", json!({"ok": true, "sync_id": 10})).unwrap();
+        writeln!(guest, "{}", json!({"ok": true, "idle": 17})).unwrap();
+        assert_eq!(exchange(&mut reader, &json!({"op":"idle"})).unwrap()["idle"], 17);
+    }
+
+    #[test]
     fn ping_collect_logs_and_errors_over_unix_socket() {
         let dir = scratch();
         let sock = dir.0.join("agent.sock");
@@ -223,11 +366,17 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let mut writer = stream;
-                writeln!(writer, r#"{{"ok":true,"guest":"windows","driver_version":"0.3.222.0"}}"#).unwrap();
+                writeln!(
+                    writer,
+                    r#"{{"ok":true,"guest":"windows","version":1,"driver_version":"0.3.222.0"}}"#
+                )
+                .unwrap();
             }
         });
         let reply = sync_driver_version_with_timeout(&sync_sock, &machine_dir, RPC_TIMEOUT).unwrap();
         assert_eq!(reply.driver_version.as_deref(), Some("0.3.222.0"));
         assert_eq!(driver_version::reported_version(&machine_dir).as_deref(), Some("0.3.222"));
+        assert_eq!(reply.helper_version, Some(1));
+        assert_eq!(reported_helper(&machine_dir), Some(1));
     }
 }

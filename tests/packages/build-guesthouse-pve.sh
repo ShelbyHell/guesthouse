@@ -25,6 +25,8 @@ fail() {
 SRC=$WORK/guesthouse-1.2.3-source
 mkdir -p "$SRC/packaging"
 cp -R "$REPO/packaging/proxmox" "$SRC/packaging/"
+mkdir -p "$SRC/guest/linux/setup"
+cp -R "$REPO/guest/linux/setup/guest" "$SRC/guest/linux/setup/"
 cp "$REPO/LICENSE" "$SRC/"
 
 inside() {
@@ -38,6 +40,7 @@ deb=$WORK/a/$DEB
 # The control file.
 [ "$(dpkg-deb -f "$deb" Package Version Architecture Depends)" = "$(printf 'Package: guesthouse-pve\nVersion: 1.2.3-1\nArchitecture: all\nDepends: pve-manager (>= 9.0~), qemu-server, curl, python3')" ] ||
     fail "the control file says: $(dpkg-deb -f "$deb" Package Version Architecture Depends)"
+[ "$(dpkg-deb -f "$deb" Suggests)" = 7zip ] || fail "missing optional ISO reader."
 size=$(dpkg-deb -f "$deb" Installed-Size)
 [ "$size" -gt 50 ] && [ "$size" -lt 1000 ] || fail "Installed-Size is $size."
 [ -z "$(dpkg-deb -f "$deb" Pre-Depends Recommends Conflicts Breaks)" ] || fail "it has more relations than it needs."
@@ -50,9 +53,16 @@ printf '%s\n' "$listing" | awk -v when="$when" '$2 != "root/root" || $4 " " $5 !
     fail "files that aren't root's or of the tag's time: $(cat "$WORK/odd")"
 names=$(printf '%s\n' "$listing" | awk '{ print substr($1, 1, 10), $6, $7, $8 }' | sed 's/ *$//' | sort)
 wanted=$(cat <<'EOF'
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-lxc.py
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-update.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-linux.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-create.py
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-menu.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-windows-server.py
+-rw-r--r-- ./usr/share/guesthouse-pve/linux-guest.tar
 -rw-r--r-- ./usr/share/doc/guesthouse-pve/copyright
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-host.sh
+-rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-native.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-qemu.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-setup.sh
 -rw-r--r-- ./usr/share/guesthouse-pve/guesthouse-pve-vm.sh
@@ -74,16 +84,34 @@ EOF
 
 # Each script is the source's, the licence too, and the link leads to guesthouse-pve.sh, which runs through it.
 dpkg-deb -x "$deb" "$WORK/x"
-for script in "$SRC"/packaging/proxmox/*.sh; do
+for script in "$SRC"/packaging/proxmox/*.{sh,py}; do
     name=${script##*/}
-    case $name in build-pve-qemu-kvm.sh | setup.sh) continue ;; esac
+    case $name in build-pve-qemu-kvm.sh | guesthouse-pve-guest.sh | private-virgl.sh | setup.sh) continue ;; esac
     cmp -s "$script" "$WORK/x/usr/share/guesthouse-pve/$name" || fail "$name isn't the source's."
+done
+mkdir "$WORK/payload"
+tar -xf "$WORK/x/usr/share/guesthouse-pve/linux-guest.tar" -C "$WORK/payload" || fail "invalid Linux payload"
+cmp -s "$SRC/packaging/proxmox/guesthouse-pve-guest.sh" "$WORK/payload/guesthouse-pve-guest.sh" || fail "missing guest helper"
+diff -r "$SRC/guest/linux/setup/guest" "$WORK/payload/setup" || fail "mismatched release scripts"
+for helper in create linux windows-server; do
+    name=guesthouse-pve-$helper.py
+    cmp -s "$SRC/packaging/proxmox/$name" "$WORK/x/usr/share/guesthouse-pve/$name" || fail "wrong $name"
 done
 cmp -s "$SRC/LICENSE" "$WORK/x/usr/share/doc/guesthouse-pve/copyright" || fail "the copyright isn't the licence."
 [ "$(readlink -f "$WORK/x/usr/sbin/guesthouse-pve")" = "$WORK/x/usr/share/guesthouse-pve/guesthouse-pve.sh" ] ||
     fail "/usr/sbin/guesthouse-pve leads to $(readlink -f "$WORK/x/usr/sbin/guesthouse-pve")"
+# The public bootstrap detects setup by this exact line, even with an older setup.sh.
+"$WORK/x/usr/sbin/guesthouse-pve" help >"$WORK/help"
+grep -Eq '^[[:space:]]*(packaging/proxmox/guesthouse-pve[.]sh|guesthouse-pve) setup$' "$WORK/help" ||
+    fail "the bootstrap cannot detect the packaged assistant."
+for command in create linux windows-server; do
+    "$WORK/x/usr/sbin/guesthouse-pve" "$command" --help >"$WORK/help" && grep -q "guesthouse-pve $command" "$WORK/help" ||
+        fail "the packaged $command command does not show its help."
+done
 "$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | grep -q '^Usage: packaging/proxmox/guesthouse-pve.sh check' ||
     fail "guesthouse-pve help, through the link, says: $("$WORK/x/usr/sbin/guesthouse-pve" help 2>&1 | head -n 2)"
+"$WORK/x/usr/sbin/guesthouse-pve" lxc --help >"$WORK/help" && grep -q 'guesthouse-pve lxc' "$WORK/help" ||
+    fail "the packaged lxc command does not show its help."
 dpkg-deb -e "$deb" "$WORK/control"
 (cd "$WORK/x" && md5sum -c --quiet "$WORK/control/md5sums") || fail "md5sums doesn't match the files."
 [ "$(wc -l <"$WORK/control/md5sums")" = "$(grep -c '^-' <<<"$wanted")" ] || fail "md5sums lacks a packaged file."
@@ -92,6 +120,13 @@ dpkg-deb -e "$deb" "$WORK/control"
 touch "$SRC"/packaging/proxmox/*
 (umask 077 && inside "$WORK/elsewhere/stage" "$WORK/b") || fail "the second build stopped: $(cat "$WORK/said")"
 cmp -s "$deb" "$WORK/b/$DEB" || fail "a second build isn't the same file."
+
+# Only a dispatcher that loads the native context check needs that file.
+scripts=$SRC/packaging/proxmox
+mv "$scripts/guesthouse-pve-native.sh" "$WORK/native"
+inside "$WORK/no-native" "$WORK/incomplete-native" && fail "it packaged a missing native context check."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-native.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+mv "$WORK/native" "$scripts/guesthouse-pve-native.sh"
 
 # A script that has to be there and isn't stops it.
 mv "$SRC/packaging/proxmox/hookscript.sh" "$WORK/hookscript.sh"
@@ -103,6 +138,11 @@ mv "$WORK/hookscript.sh" "$SRC/packaging/proxmox/hookscript.sh"
 # The workflow may use this builder on a previous release. Require the assistant only if that tag
 # dispatches it; never issue a package advertising a setup action whose implementation is missing.
 scripts=$SRC/packaging/proxmox
+mv "$scripts/guesthouse-pve-menu.sh" "$WORK/menu"
+inside "$WORK/no-menu" "$WORK/incomplete-menu" && fail "it packaged a missing guest menu."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-menu.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+mv "$WORK/menu" "$scripts/guesthouse-pve-menu.sh"
+
 mv "$scripts/guesthouse-pve-setup.sh" "$WORK/assistant"
 inside "$WORK/no-assistant" "$WORK/incomplete" && fail "it packaged a missing setup implementation."
 grep -q 'the source has no packaging/proxmox/guesthouse-pve-setup.sh' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
@@ -110,6 +150,16 @@ cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
 sed -i '/guesthouse-pve-setup.sh/d' "$scripts/guesthouse-pve.sh"
 inside "$WORK/previous" "$WORK/older" || fail "it couldn't build an older release: $(cat "$WORK/said")"
 mv "$WORK/assistant" "$scripts/guesthouse-pve-setup.sh"
+mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
+
+mv "$scripts/guesthouse-pve-lxc.py" "$WORK/lxc"
+inside "$WORK/no-lxc" "$WORK/incomplete" && fail "it packaged a missing lxc implementation."
+grep -q 'the source has no packaging/proxmox/guesthouse-pve-lxc.py' "$WORK/said" || fail "wrong failure: $(cat "$WORK/said")"
+cp "$scripts/guesthouse-pve.sh" "$WORK/dispatch"
+sed -i '/guesthouse-pve-lxc.py/d' "$scripts/guesthouse-pve.sh"
+inside "$WORK/pre-lxc" "$WORK/older" || fail "it couldn't build a release before lxc: $(cat "$WORK/said")"
+[ -f "$WORK/pre-lxc/usr/share/guesthouse-pve/guesthouse-pve-update.py" ] || fail "the older release lost update."
+mv "$WORK/lxc" "$scripts/guesthouse-pve-lxc.py"
 mv "$WORK/dispatch" "$scripts/guesthouse-pve.sh"
 
 # Outside: a stand-in podman records how it's run. The files' time comes from the source, as git archive has it.

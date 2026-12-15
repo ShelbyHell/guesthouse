@@ -14,13 +14,14 @@ use crate::ffi::{
     gh_screen_presenter_set_shared_event, gh_screen_ui_alert, gh_screen_ui_create, gh_screen_ui_destroy,
     gh_screen_ui_enter_fullscreen, gh_screen_ui_query_view_metrics, gh_screen_ui_set_empty,
     gh_screen_ui_set_pointer_note, gh_screen_ui_set_send_keys, gh_screen_ui_set_stats,
-    gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill, gh_screen_ui_wake_display_link,
-    mach_absolute_time, rmf_sub_close, rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
+    gh_screen_ui_set_title_subtitle, gh_screen_ui_set_viewer_pill, mach_absolute_time, rmf_sub_close,
+    rmf_sub_open_cursor, rmf_sub_release, take_libc_string,
 };
 use crate::input_bridge::{InputConn, InputState};
+mod apps;
 mod callbacks;
 use crate::pipeline::{
-    CommitLatencyStats, FrameSlotRing, FrameSlotToken, GpuSlotTracker, MetalPresentMailbox,
+    CommitLatencyStats, FrameSlotRing, FrameSlotToken, FrameSync, GpuSlotTracker, MetalPresentMailbox,
     PendingMetalFrame, PresentLatencyStats, PresentRoute, SurfaceFormat, Timebase, select_present_route,
 };
 use crate::resources::{self, ResourceMonitor};
@@ -44,6 +45,7 @@ struct MetalState {
     mailbox: MetalPresentMailbox,
     gpu_slots: GpuSlotTracker,
     active_generation: u32,
+    redraw: bool,
     stop: bool,
 }
 
@@ -52,6 +54,9 @@ struct FrameState {
     generation: u32,
     format: SurfaceFormat,
     ring: FrameSlotRing,
+    recheck_pending: bool,
+    sync: FrameSync,
+    verify_slots: bool,
     showing: bool,
     picture_size: Option<(i32, i32)>,
     shown_count: u64,
@@ -74,6 +79,12 @@ impl Drop for FrameState {
     }
 }
 
+struct SyncRequest {
+    session: Arc<ScreenSession>,
+    connection: u64,
+    handle: *mut c_void,
+}
+
 pub struct ScreenSession {
     media: crate::media::MediaControls,
     machine: store::Machine,
@@ -84,6 +95,12 @@ pub struct ScreenSession {
     frames_queue: DispatchQueueT,
     sub: Mutex<usize>,
     frames: Mutex<FrameState>,
+    layer_idle: Condvar,
+    visible: AtomicBool,
+    apps: AtomicBool,
+    // Keep ownership of the displayed GPU slot on one route after switching back.
+    use_metal: AtomicBool,
+    cells: Mutex<guesthouse_window_cells_core::Model>,
     metal: Arc<(Mutex<MetalState>, Condvar)>,
     ticker_stop: Arc<(Mutex<bool>, Condvar)>,
     present_thread: Mutex<Option<thread::JoinHandle<()>>>,
@@ -111,6 +128,7 @@ impl ScreenSession {
         let initial_sub = subtitle(MachineStatus::off().title(), None, false);
         let input_conn = machine.qmp.as_deref().map(|p| InputConn::open(PathBuf::from(p)));
 
+        let initial_app = apps::initial(&machine);
         let session = Arc::new_cyclic(|weak| {
             let ui_cb = GHScreenCallbacks {
                 ctx: Box::into_raw(Box::new(weak.clone())) as *mut c_void,
@@ -129,12 +147,14 @@ impl ScreenSession {
                 on_window_key_changed: Some(cb_window_key_changed),
                 on_size_settled: Some(cb_size_settled),
                 on_drop_files: Some(cb_drop_files),
+                on_visible: Some(cb_visible),
                 on_release_leaving: Some(cb_release_leaving),
                 on_send_keys_index: Some(cb_send_keys_index),
                 on_shut_down: Some(cb_shut_down),
                 on_resources_visible: Some(cb_resources_visible),
                 on_toggle_stats: Some(cb_toggle_stats),
                 on_start_machine: Some(cb_start_machine),
+                on_continue_machine: Some(cb_continue_machine),
                 on_report_problem: Some(cb_report_problem),
                 on_open_preferences: None,
                 on_capture_device: Some(cb_capture_device),
@@ -150,6 +170,7 @@ impl ScreenSession {
                     cstr(&initial_sub).as_ptr(),
                     suite.as_ref().map_or(std::ptr::null(), |name| name.as_ptr()),
                     ui_cb,
+                    initial_app.is_some(),
                 )
             };
             let sk_titles: String = send_keys_for_kind(&machine.kind)
@@ -169,11 +190,19 @@ impl ScreenSession {
                 ui,
                 frames_queue,
                 sub: Mutex::new(0),
+                layer_idle: Condvar::new(),
+                visible: AtomicBool::new(false),
+                use_metal: AtomicBool::new(initial_app.is_some()),
+                apps: AtomicBool::new(initial_app.is_some()),
+                cells: Mutex::default(),
                 frames: Mutex::new(FrameState {
                     slots: Vec::new(),
                     generation: 0,
                     format: SurfaceFormat::SdrBgra8,
                     ring: FrameSlotRing::default(),
+                    recheck_pending: false,
+                    sync: FrameSync::default(),
+                    verify_slots: false,
                     showing: false,
                     picture_size: None,
                     shown_count: 0,
@@ -192,7 +221,6 @@ impl ScreenSession {
                 input: Mutex::new(InputState {
                     conn: input_conn,
                     clipboard: None,
-                    pasteboard_seen: None,
                     captured: false,
                     pointer_taken: false,
                     pointer_inside: false,
@@ -222,6 +250,7 @@ impl ScreenSession {
             }
         });
 
+        apps::start(&session, initial_app);
         session.start_present_thread();
         session.attach_frames();
         session.start_ticker();
@@ -241,30 +270,39 @@ impl ScreenSession {
     fn present_loop(self: &Arc<Self>) {
         let (lock, cv) = &*self.metal;
         loop {
-            let step = {
+            let (step, replay) = {
                 let mut m = lock.lock().unwrap();
                 loop {
                     if m.stop || self.stopping.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(frame) = m.mailbox.take_next() {
+                    let redraw = std::mem::take(&mut m.redraw);
+                    let pending = m.mailbox.take_next();
+                    let replay = pending.is_none();
+                    let next = pending.or_else(|| {
+                        let token = m.gpu_slots.shown?;
+                        redraw.then_some(PendingMetalFrame { token, host_time: 0, signal_value: 0 })
+                    });
+                    if let Some(frame) = next {
                         if frame.token.generation != m.active_generation {
                             continue;
                         }
                         m.gpu_slots.begin_presenting(frame.token);
                         m.gpu_slots.add_gpu_read(frame.token);
-                        break frame;
+                        break (frame, replay);
                     }
                     m = cv.wait(m).unwrap();
                 }
             };
             let ctx = Arc::into_raw(Arc::clone(self)) as *mut c_void;
+            let mut missing = false;
             let ok = unsafe {
                 gh_screen_presenter_present_metal(
                     self.ui,
                     step.token.generation,
                     step.token.slot,
                     step.signal_value,
+                    &mut missing,
                     step.host_time,
                     Some(cb_metal_completed),
                     Some(cb_metal_presented),
@@ -278,12 +316,14 @@ impl ScreenSession {
                 }
                 unsafe { drop(Arc::from_raw(ctx as *const ScreenSession)) };
             }
-            let rels = {
+            {
                 let mut m = lock.lock().unwrap();
-                m.gpu_slots.finish_presenting(step.token, ok)
-            };
-            for r in rels {
-                self.release_slot(r.generation, r.slot);
+                for r in m.gpu_slots.finish_presenting(step.token, ok) {
+                    self.release_slot(r.generation, r.slot);
+                }
+            }
+            if replay {
+                continue;
             }
             let mut f = self.frames.lock().unwrap();
             let tb = f.timebase;
@@ -297,12 +337,22 @@ impl ScreenSession {
     }
 
     fn attach_frames(self: &Arc<Self>) {
+        if !self.stopping.load(Ordering::Acquire) {
+            let ctx = Arc::into_raw(Arc::clone(self)).cast_mut().cast();
+            unsafe { crate::ffi::dispatch_async_f(self.frames_queue, ctx, cb_open_frames) };
+        }
+    }
+
+    // Open and replace subscriptions on the same serial queue as rmframes
+    // callbacks. In particular SLOTS cannot race installing the new reader.
+    fn open_frames(self: &Arc<Self>) {
         if self.stopping.load(Ordering::Acquire) {
             return;
         }
         let Some(service) = self.machine.frames.as_deref() else {
             return;
         };
+        let sync = self.frames.lock().unwrap().sync.hello_sync();
         self.close_sub();
         let ctx = Arc::as_ptr(self) as *mut c_void;
         let sub_cb = RmfSubCallbacks {
@@ -324,19 +374,65 @@ impl ScreenSession {
                 self.frames_queue,
                 sub_cb,
                 cur_cb,
-                RMF_HELLO_GPU_SYNC,
+                if sync { RMF_HELLO_GPU_SYNC } else { 0 },
                 err.as_mut_ptr(),
                 err.len(),
             )
         };
         if sub.is_null() {
+            self.reset_sync();
             let me = Arc::into_raw(Arc::clone(self)) as *mut c_void;
             unsafe { gh_screen_dispatch_after_secs(1.0, Some(cb_retry_attach), me) };
             return;
         }
         *self.sub.lock().unwrap() = sub as usize;
-        let sync_ctx = Arc::into_raw(Arc::clone(self)) as *mut c_void;
-        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, sync_ctx);
+    }
+
+    fn reset_sync(&self) {
+        let mut f = self.frames.lock().unwrap();
+        f.sync.reset();
+        f.verify_slots = false;
+        unsafe { gh_screen_presenter_set_shared_event(self.ui, std::ptr::null_mut()) };
+    }
+
+    // Called by the one-second ticker after connecting the agent. Plain frames
+    // have no signal to trigger a retry and the guest may even be idle.
+    fn ask_sync_event(self: &Arc<Self>) {
+        let Some(service) = self.machine.frames.as_deref() else { return };
+        let connection = {
+            let f = self.frames.lock().unwrap();
+            if f.sync.imported || f.slots.is_empty() || *self.sub.lock().unwrap() == 0 {
+                return;
+            }
+            f.sync.connection
+        };
+        let request =
+            Box::new(SyncRequest { session: Arc::clone(self), connection, handle: std::ptr::null_mut() });
+        self.agent.fetch_frame_sync_event(service, cb_sync_event_fetched, Box::into_raw(request).cast());
+    }
+
+    /// A BYE gives the publisher every slot back, including any still being
+    /// sampled. Stop taking new frames and drain the plain reader first.
+    fn finish_upgrade(self: &Arc<Self>) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let mut f = self.frames.lock().unwrap();
+        if !f.sync.upgrading {
+            return;
+        }
+        self.detach_layer(&mut f);
+        let mut m = self.metal.0.lock().unwrap();
+        if f.ring.held_count() > 0 || m.mailbox.has_pending() || m.gpu_slots.reading() {
+            self.schedule_recheck(&mut f);
+            return;
+        }
+        m.gpu_slots.reset_for_new_generation();
+        drop(m);
+        f.sync.upgrading = false;
+        f.verify_slots = true;
+        drop(f);
+        self.open_frames();
     }
 
     fn close_sub(&self) {
@@ -347,9 +443,54 @@ impl ScreenSession {
     }
 
     fn release_slot(&self, generation: u32, slot: u32) {
-        let addr = *self.sub.lock().unwrap();
-        if addr != 0 {
-            unsafe { rmf_sub_release(addr as RmfSubPtr, generation, slot) };
+        let addr = self.sub.lock().unwrap();
+        if *addr != 0 {
+            unsafe { rmf_sub_release(*addr as RmfSubPtr, generation, slot) };
+        }
+    }
+
+    /// On frames_queue, after the replacement transaction has been flushed.
+    /// The publisher stops sending at four holds, and a hidden window may
+    /// lose its display link. Neither arrivals nor vsync can drive this alone.
+    fn reap_layer(&self, f: &mut FrameState) {
+        let pending = f.ring.reap(
+            Instant::now(),
+            |slot| {
+                let surface = f.slots[slot as usize];
+                !surface.is_null() && unsafe { crate::ffi::IOSurfaceIsInUse(surface) }
+            },
+            |t, _| {
+                self.release_slot(t.generation, t.slot);
+            },
+        );
+        if !pending {
+            self.layer_idle.notify_all();
+        } else {
+            self.schedule_recheck(f);
+        }
+    }
+
+    fn schedule_recheck(&self, f: &mut FrameState) {
+        if !f.recheck_pending {
+            f.recheck_pending = true;
+            let me = self as *const Self;
+            // Keep the session alive until the single outstanding timer runs.
+            unsafe {
+                Arc::increment_strong_count(me);
+                let when = crate::ffi::dispatch_time(0, 1_000_000);
+                crate::ffi::dispatch_after_f(when, self.frames_queue, me.cast_mut().cast(), cb_recheck_layer);
+            }
+        }
+    }
+
+    fn detach_layer(&self, f: &mut FrameState) {
+        if let Some(waiting) = f.ring.waiting.take() {
+            self.release_slot(waiting.generation, waiting.slot);
+        }
+        if f.ring.shown.is_some() {
+            unsafe { gh_screen_presenter_present_layer(self.ui, std::ptr::null_mut(), 0) };
+            f.ring.retire(true, Instant::now());
+            self.reap_layer(f);
         }
     }
 
@@ -365,7 +506,8 @@ impl ScreenSession {
                 if me.stopping.load(Ordering::Acquire) {
                     break;
                 }
-                {
+                let paused = me.status.lock().unwrap().state == "paused";
+                if !paused {
                     let mut inp = me.input.lock().unwrap();
                     inp.sync_clipboard(me.ui, &me.machine.folder, me.machine.clipboard.as_deref());
                     if inp.pointer_taken && !inp.conn.as_ref().is_some_and(|c| c.link.has_mouse()) {
@@ -374,8 +516,11 @@ impl ScreenSession {
                 }
                 me.media.update_captures(me.ui);
                 if tick.is_multiple_of(2) && !me.stopping.load(Ordering::Acquire) {
+                    me.ask_sync_event();
                     let fps = me.on_second_tick();
-                    resources::refresh(&me.resources, me.ui, fps);
+                    if !paused {
+                        resources::refresh(&me.resources, me.ui, fps);
+                    }
                 }
                 tick += 1;
                 let guard = stop_lock.lock().unwrap();
@@ -469,16 +614,28 @@ impl ScreenSession {
         let act = match emp.action {
             Some(EmptyAction::Start) => 1,
             Some(EmptyAction::ReportProblem) => 2,
+            Some(EmptyAction::Continue) => 3,
             None => 0,
         };
         let enabled = match emp.action {
             Some(EmptyAction::Start) => {
-                self.machine.startable && self.agent.is_connected() && st.state == "off"
+                self.machine.startable
+                    && self.agent.is_connected()
+                    && matches!(st.state.as_str(), "off" | "failed")
             }
             Some(EmptyAction::ReportProblem) => true,
+            Some(EmptyAction::Continue) => self.agent.is_connected(),
             None => false,
         };
-        unsafe { gh_screen_ui_set_empty(self.ui, !showing, cstr(&emp.message).as_ptr(), act, enabled) };
+        unsafe {
+            gh_screen_ui_set_empty(
+                self.ui,
+                !showing || st.state == "paused",
+                cstr(&emp.message).as_ptr(),
+                act,
+                enabled,
+            )
+        };
 
         if sh.state == "listening"
             && let Some(viewer) = sh.viewer.as_deref()
@@ -488,7 +645,11 @@ impl ScreenSession {
         } else {
             unsafe { gh_screen_ui_set_viewer_pill(self.ui, std::ptr::null()) };
         }
-        self.input.lock().unwrap().sync_toolbar(self.ui, st.state == "running", self.machine.sound);
+        let mut input = self.input.lock().unwrap();
+        if st.state == "paused" {
+            input.handle_release(self.ui, false);
+        }
+        input.sync_toolbar(self.ui, st.state == "running", self.machine.sound);
     }
 
     fn send_wanted_screen(self: &Arc<Self>, wanted: WantedScreen) {
@@ -502,10 +663,9 @@ impl ScreenSession {
                 refresh_hz: guesthouse_core::screen_size::clamp_refresh_hz(wanted.refresh_hz as u32),
             };
             let _ = guesthouse_core::screen_size::record(&id, core_w);
+            // Sent, and once taken kept as the size the machine starts in next time.
             let not_taken = match store::default_folder().and_then(|m| store::find(&m, &id).ok()) {
-                Some(m) => m.launch.is_some_and(|l| {
-                    guesthouse_core::screen_size::send(&id, &l.host_control, core_w).is_err()
-                }),
+                Some(m) => guesthouse_core::screen_size::tell(&m, core_w).is_err(),
                 None => false,
             };
             me.size_not_taken.store(not_taken, Ordering::Relaxed);
@@ -518,6 +678,7 @@ impl ScreenSession {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
+        apps::stop(self);
         self.resources.lock().unwrap().stop();
         {
             let mut s = self.ticker_stop.0.lock().unwrap();
@@ -541,17 +702,32 @@ impl ScreenSession {
         if let Some(h) = self.ticker_thread.lock().unwrap().take() {
             let _ = h.join();
         }
+        // The app owns the session until process exit. Release staged Finder
+        // files explicitly once the clipboard ticker can no longer use them.
+        self.input.lock().unwrap().clipboard = None;
         self.media.shutdown();
-        let ring_rels = self.frames.lock().unwrap().ring.drain_all();
-        for r in ring_rels {
-            self.release_slot(r.generation, r.slot);
-        }
+        // Serialize with the last frame. BYE frees all holds just like RELEASE.
+        unsafe {
+            crate::ffi::dispatch_sync_f(
+                self.frames_queue,
+                (self as *const Self).cast_mut().cast(),
+                cb_detach_layer,
+            )
+        };
+        let f = self.frames.lock().unwrap();
+        drop(self.layer_idle.wait_timeout_while(f, Duration::from_millis(300), |f| f.ring.held_count() > 0));
         self.close_sub();
         self.agent.close();
         self.input.lock().unwrap().handle_release(self.ui, false);
         if let Some(path) = self.pid_file.lock().unwrap().take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+impl Drop for ScreenSession {
+    fn drop(&mut self) {
+        // An outstanding XPC reply can still enqueue its cleanup after shutdown.
         unsafe { dispatch_release(self.frames_queue) };
     }
 }
@@ -583,7 +759,7 @@ impl AgentEvents for SessionAgentEvents {
         }
         if status.is_alive() {
             s.was_alive.store(true, Ordering::Relaxed);
-        } else if s.was_alive.load(Ordering::Relaxed) {
+        } else if status.closes_window(s.was_alive.load(Ordering::Relaxed)) {
             unsafe { gh_screen_app_terminate() };
         }
         *s.status.lock().unwrap() = status;

@@ -41,6 +41,19 @@ pub extern "C" fn guesthouse_agent_socket_path() -> *mut c_char {
     }
 }
 
+/// Sends the agent's standard output and error to its log, `Run/agent.log` in the support folder,
+/// for an agent launchd started, which has no output of its own. `build` is said on the log's first
+/// line. False without a home folder or when the log could not be opened.
+///
+/// # Safety
+/// `build` is null or a nul-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guesthouse_agent_log_to_file(build: *const c_char) -> bool {
+    // SAFETY: as the caller promises.
+    let build = unsafe { from_c(build) }.unwrap_or("unknown");
+    store::support_folder().is_some_and(|support| crate::agent_log::take_output(&support, build))
+}
+
 /// Makes the agent for this user and finds the machines still running. `signed` is whether the
 /// agent's code carries a Developer ID signature. Null without a home folder. Never freed: an
 /// agent lasts as long as its process.
@@ -84,14 +97,17 @@ pub unsafe extern "C" fn guesthouse_agent_set_build(
     }
 }
 
-/// Whether the agent has nothing running and nobody listening.
+/// The XPC server calls once a second to check for wake and whether the agent may leave.
 ///
 /// # Safety
 /// `agent` came from `guesthouse_agent_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guesthouse_agent_is_idle(agent: *const Agent) -> bool {
     // SAFETY: as the caller promises.
-    unsafe { agent.as_ref() }.is_some_and(Agent::is_idle)
+    unsafe { agent.as_ref() }.is_some_and(|agent| {
+        agent.check_for_wake();
+        agent.is_idle()
+    })
 }
 
 /// Answers on the socket at `path` until the agent is idle. Returns 0 when it ended idle, 1

@@ -25,6 +25,8 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
         sh dxmt-win/airconv-build.sh ROOT
 
+   After changing the airconv patches, use a fresh build root. The fetch step applies the patches when it first creates `ROOT/.tools/airconv-src`.
+
 2. The kernel driver, the user-mode driver and the tools:
 
         sh ruxnwddm/build.sh ROOT
@@ -48,6 +50,15 @@ Microsoft's packages are under Microsoft's licence, which you accept when you fe
 
 The output is in `ROOT/build/ruxnwddm`, `ROOT/build/dxmt-win`, `ROOT/build/vk-win`, and `ROOT/build/gl-win`. `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, and `ruxngl.dll` are built as ARM64X hybrid DLLs so both native arm64 and x64 apps under Prism load them, alongside 32-bit x86 companion DLLs (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxngl32.dll`) for 32-bit x86 WoW64 processes.
 
+## Check DXIL shader inputs
+
+On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the DXMT build beside its `ruxndxgi.dll`, `ruxnd3d12.dll` and `winemetal.dll`. In a command prompt run
+
+    set RUXN_AIR_CACHE=0
+    d3d12more-x64.exe dxmt inputmask
+
+The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
+
 ## Signing
 
 Build the Kosmodrom panel on Windows before gathering the files to sign. From the repository root,
@@ -65,13 +76,35 @@ Never put the private key in the package or in this repo. `release/package.sh` r
 The driver is installed by one file, `guesthouse-guest-setup.exe`. Three steps make it, all on the Mac:
 
 1. `dotnet build -c Release release/GuesthouseResize.csproj -o SIGNED_DIR` builds the display helper, and `ruxnmft/build.sh ROOT` the video decoder's DLLs; put them beside the signed driver files.
-2. `release/payload.sh SIGNED_DIR PAYLOAD` lays out what the program installs: `setup.ps1`, `driver\` with the INF, the catalog and the INF's files, the display helper, the Kosmodrom panel, and the public certificate when `SIGNED_DIR` has one. It prints the version, from the INF's `DriverVer`.
+2. `release/payload.sh SIGNED_DIR PAYLOAD` lays out what the program installs: `setup.ps1`, `driver\` with the INF, the catalog and the INF's files, the display helper, the Kosmodrom panel, the Media Foundation decoder and the public certificate when `SIGNED_DIR` has one. It prints the version, from the INF's `DriverVer`.
 3. Build `windows/setup` twice, for Windows on ARM with `--features guest` (the program) and for the Mac (the packer), then pack:
    `guesthouse-setup --pack --exe target/aarch64-pc-windows-gnullvm/release/guesthouse-setup.exe --payload PAYLOAD --version VERSION --out guesthouse-guest-setup.exe`.
 
 To sign with your own certificate, sign the exes and DLLs in `PAYLOAD` before step 3, and the packed exe after it; signing the packed exe changes nothing the program reads. `guesthouse-setup --pack --uninstaller --exe ... --version VERSION --out PAYLOAD/uninstall.exe` makes the uninstaller ahead, so that it is signed with the rest.
 
 Try it in a guest with `guesthouse-guest-setup.exe --dry-run`, which changes nothing.
+
+The Windows graphics workflow stages the signed setup files as the `windows-pvg-setup-payload` artifact for step 3. Its separate loose-file publication serves older Mac apps and does not register a decoder.
+
+### Video decode
+
+Build with `sh ruxnmft/build.sh ROOT` before signing. Put both `ruxnmft.dll` (ARM64X, native ARM64 and x64 through Prism) and `ruxnmft32.dll` (x86) in the signing folder. Both need an embedded signature Windows trusts. The two 64-bit architectures share one COM registration. The installer invokes `media.ps1` for both registry views. It retains the current registered copies under `Decoders` while it updates the payload under `media`. Existing players may keep a DLL loaded until they close. The helper checks both files before changing registration. On a failed install or uninstall it attempts to restore the previous pair in reverse order and reports any rollback errors. Uninstall unregisters the copies it owns before removing the files. If a registered DLL is missing or its signature is invalid, repair the installation before uninstalling.
+
+In a test guest run `vtprobe.exe --registered` to enumerate the transform for H.264 and HEVC and create it through COM. After removal run `vtprobe.exe --unregistered` in a fresh process. This checks that neither codec lists the transform and that COM reports the class as unregistered. Repeat both checks with ARM64, x64 and x86 builds of the probe.
+
+In an isolated lab clone with synthetic USB sources only, `vtprobe.exe --synthetic` plays a 500 Hz tone and checks 1 kHz PCM and a two-tone YUY2 image from the Guesthouse USB devices. Feed the devices before starting the probe and impose a process timeout because a camera read can block. WaveOut completion alone does not verify the tone at the virtual output.
+
+Use `vtprobe.exe --play STREAM h264 1920 1080 60` or `hevc` with an Annex B file and its `.idx` (byte offset, byte count and presentation frame number at 60 Hz). Leave the full index in place. The optional final number selects the first 60 presentation times, including any extra input needed to decode them. The probe drains, checks presentation times and durations, and draws numbered frames with GDI. It reports total decoded frames including references, frames in the interval ready by its deadline, and GDI submissions overall and by that deadline. A submission counts only as a draw request. Verify visibility independently at the guest desktop. The decoder uses the named virtio-serial port and handles one player at a time. Registration does not make it the preferred decoder or provide DXVA.
+
+Run `vtprobe.exe --cadence 120` on a 1920 × 1080 desktop to check 120 numbered synthetic frames without the decoder. The optional count defaults to 60 and accepts 1 through 255. Use the same count for each `--play` test. At 60 fps, 120 frames span 119 intervals or 1.98333 seconds. Count each number on its first appearance at the exported desktop, even if a faster desktop shows that number several times.
+
+The player queues up to six NV12 frames at 1080p and two at larger sizes. The desktop thread uses NEON for unscaled ARM64 conversion. It primes the window while the decoder fills the queue. At a reported 60 Hz it follows the compositor via DwmFlush. At higher rates the timer follows the original video timestamps. On a fast desktop (at least 90 Hz) it limits catch-up to a quarter of a video interval per frame to give the compositor time to consume a late bitmap. A 120 Hz virtual desktop gives each 60 fps timestamp two scanout opportunities. Verify `refresh_hz` in the output, since the guest can select a different mode.
+
+Set `GUESTHOUSE_VDEC_STATS=1` in the probe process to log payload bytes, read count, time spent reading and time spent decompressing at session close. After playback, each `GDI` line gives the frame number, nominal deadline, time ready for the blit and time drawn in seconds from the start of input. The trace covers up to 32,768 frames. For longer clips within that limit, the top marker row carries the low byte of the frame number and the second row carries the high byte. The readiness and drawing deadlines include startup. The decoder duration includes any wait for a free display slot.
+
+QEMU patch 0026 reduces notifications across multiple guest buffers. Windows vioser can still complete one read per 4 KiB descriptor. The client limits the requested read length accordingly and reuses compressed frame storage.
+
+The peers negotiate display order and LZ4 independently. The Windows reader initially requests raw NV12. It times payload reads alone and requests compression below 150 MB/s, returning to raw above 200 MB/s. These are initial thresholds from a synthetic 1080p socket test. LZ4 costs about 8 ms per 3.1 MB frame on that host and typically saves about half the bytes. The host can always send raw NV12 when a block saves less than one eighth. Monitor the helper log for hardware use and actual payload bytes.
 
 ## The package of loose files
 

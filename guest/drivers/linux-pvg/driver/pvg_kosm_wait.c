@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Kosmodrom, the second way to the Mac's GPU (pvg_kosm.c): who waits, and
+ * Kosmodrom, the way to the Mac's GPU (pvg_kosm.c): who waits, and
  * for what. BYPASS_WAIT sleeps until the helper has done something,
  * BYPASS_FENCE turns a queue's commit into a sync_file, BYPASS_GATE turns a
  * sync_file into an event slot the helper waits on. ctx_wait[] in the kernel
@@ -225,7 +225,7 @@ int pvg_kosm_fence_ioctl(struct drm_device *drm, void *data, struct drm_file *fi
 	smp_mb();
 	kosm_ctx_wake(ctx, kosm_ctx_gone(ctx) ? -ENODEV : 0);
 	if (first)
-		mod_delayed_work(system_wq, &ctx->kosm->fence_work, msecs_to_jiffies(1000));
+		mod_delayed_work(PVG_SYSTEM_WQ, &ctx->kosm->fence_work, msecs_to_jiffies(1000));
 	kosm_count(ctx->kosm, &ctx->kosm->counts.fences, 1);
 
 	dma_fence_put(&fence->base);

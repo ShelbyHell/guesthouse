@@ -88,7 +88,7 @@ pub fn cleanup_after_stop(machines: &Path, id: &str, run_dir: &Path, delete_if_m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::{DEFAULT_SCALE, Graphics};
+    use crate::launch::DEFAULT_SCALE;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -138,28 +138,27 @@ mod tests {
         let machine = store::find(&machines, "demo").unwrap();
         assert!(machine.throwaway);
         let mut launch = Launch {
-            graphics: Graphics::Qemu,
             kind: "windows".into(),
             scale: DEFAULT_SCALE,
             keyboard: None,
             sound: false,
             sound_on: true,
             tso: false,
-            guest_graphics: None,
+            large_mtu: false,
             memory_give_back: false,
-            graphics_device: None,
-            kosm_device: false,
             kosm_rom: None,
             cores: 2,
             memory_mb: 2048,
             disk: machines.join("demo").join(DISK_FILE),
+            disk_flush: Default::default(),
             firmware_code: machines.join("demo").join("code.fd"),
             firmware_vars: machines.join("demo").join(VARS_FILE),
             stick: None,
             installer: None,
+            disc: None,
+            manual_linux: false,
             answer_disc: None,
             installer_boot: None,
-            option_rom: None,
             modes: vec![],
             frame_name: "guesthouse.demo".into(),
             run_dir: store::run_folder(&machines, "demo"),
@@ -167,6 +166,7 @@ mod tests {
             input_socket: PathBuf::from("/tmp/in.sock"),
             remote_socket: PathBuf::from("/tmp/rem.sock"),
             clipboard_socket: PathBuf::from("/tmp/clip.sock"),
+            app_windows_socket: None,
             guest_agent_socket: PathBuf::from("/tmp/agent.sock"),
             host_socket: PathBuf::from("/tmp/host.sock"),
             host_control: PathBuf::from("/tmp/hc.sock"),

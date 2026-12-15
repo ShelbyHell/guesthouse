@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Main sequential event loop, machine store refresh, notifications, menu bar, and quit guard.
 
+pub mod activity;
+pub mod crash;
 pub mod drivers;
+mod launch;
 pub mod message;
 pub mod palette;
+mod power;
 pub mod screen;
 pub mod thumbnails;
 pub mod updates;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -32,7 +36,7 @@ use self::screen::ScreenManager;
 use self::updates::UpdateState;
 use crate::actions::{self, AreaState};
 use crate::agent::{AgentClient, AgentEvent, AgentPacket};
-use crate::args::{LaunchOptions, SecondLaunchAsk};
+use crate::args::LaunchOptions;
 use crate::shell::prefs::{Prefs, QuitBehavior};
 use crate::shell::{MenuBarItem, MetalGpuInfo, QuitChoice, Shell};
 
@@ -52,11 +56,31 @@ impl MachineEntry {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state.as_str(), "starting" | "running" | "stopping" | "stopping_stalled" | "installing")
+        matches!(
+            self.state.as_str(),
+            "starting" | "running" | "paused" | "stopping" | "stopping_stalled" | "installing"
+        )
     }
 
     pub fn is_installing(&self) -> bool {
         self.state == "installing" || self.install.as_ref().is_some_and(|i| i.state == InstallPhase::Running)
+    }
+
+    pub fn linux_iso(&self) -> Option<&Path> {
+        if self.install.is_some() {
+            return None;
+        }
+        guesthouse_core::create::linux_iso(&self.machine)
+    }
+
+    pub fn can_eject_linux_iso(&self) -> bool {
+        matches!(self.state.as_str(), "off" | "stopped" | "failed") && self.linux_iso().is_some()
+    }
+
+    pub fn serial_console_dir(&self) -> Option<&Path> {
+        let launch = self.machine.launch.as_ref()?;
+        (self.is_running() && self.install.is_none() && launch.manual_linux)
+            .then_some(launch.run_dir.as_path())
     }
 }
 
@@ -106,6 +130,8 @@ pub struct App {
     pub at_login: bool,
     pub seen_installs: HashSet<String>,
     pub revealed_credentials: HashMap<String, String>,
+    /// The ends of the shown machine's logs, for its Activity Log.
+    pub activity: activity::ActivityTails,
     pub print_states: bool,
     pub pending_start: Option<String>,
     pub pending_shut_down: Option<String>,
@@ -117,11 +143,13 @@ pub struct App {
     pub pending_decline: Option<String>,
     pub pending_import: Option<PathBuf>,
     last_telemetry_at: Instant,
+    window_visible: bool,
     last_thumb_at: Instant,
+    thumbnail_frames: thumbnails::Frames,
 }
 
 impl App {
-    /// Initializes app state, spawns background ticker, and triggers initial load.
+    /// Initializes app state and triggers initial load.
     pub fn new(
         opts: &LaunchOptions,
         support_dir: PathBuf,
@@ -194,6 +222,7 @@ impl App {
             at_login,
             seen_installs,
             revealed_credentials: HashMap::new(),
+            activity: Default::default(),
             print_states: opts.print_states,
             pending_start: opts.start_machine.clone(),
             pending_shut_down: opts.shut_down_machine.clone(),
@@ -205,7 +234,9 @@ impl App {
             pending_decline: opts.decline_machine.clone(),
             pending_import: opts.import_path.clone(),
             last_telemetry_at: Instant::now() - Duration::from_secs(10),
+            window_visible: false,
             last_thumb_at: Instant::now() - Duration::from_secs(10),
+            thumbnail_frames: Default::default(),
         };
         app.reload_machines();
         app.sync_menu_bar();
@@ -264,6 +295,18 @@ impl App {
                 .get(&m.id)
                 .cloned()
                 .or_else(|| install_state::load(&machines_dir.join(&m.id)));
+            // A new installation can reuse the ID of a machine whose ready page was dismissed.
+            if install
+                .as_ref()
+                .is_some_and(|i| matches!(i.state, InstallPhase::Running | InstallPhase::Failed))
+                && self.seen_installs.remove(&m.id)
+            {
+                crate::shell::prefs::Prefs::set_seen_installs(
+                    self.shell.as_ref(),
+                    self.custom_support_dir,
+                    &self.seen_installs,
+                );
+            }
             let (state, reason) = match live {
                 Some(s) => (s.state.clone(), s.reason.clone()),
                 None => ("stopped".to_string(), None),
@@ -278,6 +321,7 @@ impl App {
         self.selected = prev_selected
             .filter(|id| self.machines.iter().any(|m| &m.machine.id == id))
             .or_else(|| self.machines.first().map(|m| m.machine.id.clone()));
+        crate::view_model::keep_to_offered_tabs(self);
         self.loaded = true;
         let running = self.machines.iter().filter(|m| m.is_busy()).count();
         self.running_count_shared.store(running, Ordering::Relaxed);
@@ -285,6 +329,7 @@ impl App {
             actions::storage::refresh_snapshots(self, &sel);
         }
         actions::network::refresh_interfaces(self);
+        actions::network::refresh_mtu(self);
         if self.print_states {
             self.dump_states();
         }
@@ -372,10 +417,14 @@ impl App {
             .and_then(|exe| tools::helpers_beside(&exe))
             .map(|h| h.join(tool.file_name()));
         let places = Places::on_this_mac(tool, setting, bundled, self.shell.is_signed_build());
-        tools::locate_checked(tool, &places)
-            .or_else(|_| tools::locate(tool, &places))
-            .ok()
-            .map(|f| f.path.to_string_lossy().into_owned())
+        // The agent checks capabilities. The previous fallback returned this very path
+        // even when the device probe failed, after waiting for QEMU on the UI thread.
+        tools::locate(tool, &places).ok().map(|f| f.path.to_string_lossy().into_owned())
+    }
+
+    /// Use the same search order as start_machine, without spawning QEMU during rendering.
+    pub fn has_virtiofs_helper(&self) -> bool {
+        self.launch_qemu().is_some_and(|path| tools::has_virtiofs_helper(Path::new(&path)))
     }
 
     /// Returns the resolved QEMU binary path if present.
@@ -383,56 +432,25 @@ impl App {
         self.resolved_tool(Tool::Qemu)
     }
 
-    pub fn start_machine(&mut self, machine_id: &str) {
-        let Some(entry) = self.entry(machine_id).cloned() else {
-            return;
-        };
-        if self.driver_checks.preparing.as_deref() == Some(&entry.machine.id) {
-            self.set_toast("Wait until the driver is ready for the next start", false);
-            return;
-        }
-        if entry.is_busy() {
-            return;
-        }
-        let sp = Prefs::machine_screen(self.shell.as_ref(), self.custom_support_dir, &entry.machine.id);
-        let scale = if sp.sharp { 2 } else { 1 };
-        let refresh_hz = Some(sp.fixed_refresh_hz.clamp(30, 240) as u16);
-        let use_pvg = entry.machine.graphics != "qemu";
-        let qemu = if use_pvg {
-            self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu))
-        } else {
-            self.resolved_tool(Tool::Qemu)
-        };
-        let pvg_host = use_pvg.then(|| self.resolved_tool(Tool::PvgHost)).flatten();
-        let rmhost = self.resolved_tool(Tool::Rmhost);
-        let share_program = self.resolved_tool(Tool::Share);
-        let gg = entry.machine.guest_graphics.as_deref().map(str::to_string);
-        self.push_log(format!("Starting machine '{}'", entry.machine.id));
-        self.agent.send(Op::Start {
-            machine: entry.machine.id.clone(),
-            qemu,
-            rmhost,
-            pvg_host,
-            scale: Some(scale),
-            refresh_hz,
-            guest_graphics: gg,
-            share_program,
-        });
-    }
-
-    pub fn shutdown_machine(&mut self, machine_id: &str) {
-        self.push_log(format!("Shutting down machine '{machine_id}'"));
-        self.agent.send(Op::Shutdown { machine: machine_id.to_string() });
-    }
-
-    pub fn force_off_machine(&mut self, machine_id: &str) {
-        self.push_log(format!("Force stopping machine '{machine_id}'"));
-        self.agent.send(Op::ForceOff { machine: machine_id.to_string() });
+    pub fn launch_qemu(&self) -> Option<String> {
+        self.resolved_tool(Tool::PvgQemu).or_else(|| self.resolved_tool(Tool::Qemu))
     }
 
     pub fn open_screen(&mut self, machine_id: &str) {
+        actions::apps::cancel(self, machine_id);
+        self.open_viewer(machine_id, None);
+    }
+
+    pub fn open_viewer(&mut self, machine_id: &str, program: Option<&str>) {
         let force_socket = self.agent.transport() == crate::agent::AgentTransport::Socket;
-        match self.screen.open(machine_id, &self.support_dir, force_socket, self.shell.as_ref()) {
+        match self.screen.open(
+            machine_id,
+            &self.support_dir,
+            force_socket,
+            self.shell.as_ref(),
+            &self.tx,
+            program,
+        ) {
             Ok(()) => self.push_log(format!("Opened screen viewer for '{machine_id}'")),
             Err(err) => {
                 self.push_log(format!("Screen open failed: {err}"));
@@ -449,7 +467,11 @@ impl App {
             .map(|m| MenuBarItem {
                 kind: "machine".into(),
                 id: m.machine.id.clone(),
-                title: m.machine.name.clone(),
+                title: if m.state == "paused" {
+                    format!("{} · Paused", m.machine.name)
+                } else {
+                    m.machine.name.clone()
+                },
                 detail: String::new(),
                 enabled: true,
             })
@@ -506,6 +528,7 @@ impl App {
         match msg {
             AppMsg::Ui(action) => {
                 actions::act(self, action);
+                actions::network::refresh_mtu(self);
             }
             AppMsg::Agent(ev) => self.handle_agent_event(ev),
             AppMsg::SecondLaunch(ask) => self.handle_second_launch(ask),
@@ -514,6 +537,22 @@ impl App {
                 "stop" => self.shutdown_machine(&id),
                 _ => self.shell.activate_app(),
             },
+            AppMsg::WindowVisible(visible) => {
+                if self.print_states {
+                    eprintln!(
+                        "preview visible={visible} {}",
+                        if visible { "refresh" } else { "skip=occluded" }
+                    );
+                }
+                if visible && !self.window_visible {
+                    self.refresh_visible(true);
+                } else if !visible && self.window_visible {
+                    self.thumbnail_frames.hidden();
+                }
+                self.window_visible = visible;
+                dirty = false;
+            }
+            AppMsg::Programs(id, result) => actions::apps::found(self, id, result),
             AppMsg::Tick => dirty = self.on_tick(),
             AppMsg::Telemetry(snap) => {
                 self.telemetry = Some(snap);
@@ -564,6 +603,8 @@ impl App {
                     }
                 }
             }
+            AppMsg::Work(msg) => actions::work::handle(self, msg),
+            AppMsg::ScreenClosed(closed) => self.tell_screen_closed(closed),
             AppMsg::QuitAfterFired => {
                 self.closing.store(true, Ordering::Relaxed);
                 return (false, true);
@@ -624,30 +665,50 @@ impl App {
                 self.push_log("Agent needs Login Items approval in System Settings");
             }
             AgentEvent::Disconnected { why } => {
+                actions::storage::disconnected(self);
+                actions::storage::disc_disconnected(self);
+                self.areas.network.mtu = None;
                 self.agent_connected = false;
                 self.agent_error = Some(why.clone());
                 self.push_log(format!("Agent disconnected: {why}"));
             }
             AgentEvent::Packet(pkt) => match *pkt {
                 AgentPacket::State(st) => {
-                    let prev = self.agent_states.get(&st.machine).map(|s| s.state.clone());
-                    if prev.as_deref() != Some("running") && st.state == "running" && self.at_login {
+                    let before = self.agent_states.get(&st.machine).cloned();
+                    let prev = before.as_ref().map(|s| s.state.clone());
+                    if !matches!(prev.as_deref(), Some("running" | "paused"))
+                        && st.state == "running"
+                        && self.at_login
+                    {
                         self.shell.notify(
                             &format!("started.{}", st.machine),
                             "Machine Started",
                             &format!("{} is running", st.machine),
                         );
-                    } else if st.state == "failed"
-                        && let Some(reason) = &st.reason
-                    {
-                        self.shell.notify(
-                            &format!("failed.{}", st.machine),
-                            "Machine Failed to Start",
-                            reason,
-                        );
+                    } else if prev.as_deref() != Some("failed") || st.state != "failed" {
+                        self.tell_what_died(before.as_ref(), &st);
                     }
-                    self.agent_states.insert(st.machine.clone(), st);
+                    let id = st.machine.clone();
+                    // Windows needs the person to review the licence and complete OOBE.
+                    // Open once as Setup starts, never on a background machine or a progress tick.
+                    let show_setup = st.state == "running"
+                        && prev.as_deref() != Some("running")
+                        && !self.at_login
+                        && self.selected.as_deref() == Some(id.as_str())
+                        && self.install_states.get(&id).is_some_and(|info| {
+                            info.windows_express
+                                && info.state == InstallPhase::Running
+                                && info.current == Some(guesthouse_core::install::plan::Step::InstallSystem)
+                        });
+                    if show_setup && !self.screen.is_open(&id) {
+                        self.open_screen(&id);
+                    }
+                    if matches!(st.state.as_str(), "off" | "failed" | "stopped") {
+                        actions::apps::cancel(self, &id);
+                    }
+                    self.agent_states.insert(id.clone(), st);
                     self.reload_machines();
+                    actions::apps::resume(self, &id);
                 }
                 AgentPacket::Share(sh) => {
                     self.share_states.insert(sh.machine.clone(), sh);
@@ -658,6 +719,11 @@ impl App {
                     self.reload_machines();
                 }
                 AgentPacket::Reply(resp) => {
+                    actions::storage::reply(self, &resp);
+                    actions::storage::disc_reply(self, &resp);
+                    if actions::network::mtu_reply(self, &resp) {
+                        return;
+                    }
                     if !resp.ok
                         && let Some(err) = &resp.error
                     {
@@ -684,118 +750,15 @@ impl App {
         }
     }
 
-    fn run_pending_launch_actions(&mut self) {
-        if let Some(target) = self.pending_start.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            self.selected = Some(id.clone());
-            self.start_machine(&id);
-        }
-        if let Some(target) = self.pending_shut_down.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            self.shutdown_machine(&id);
-        }
-        if let Some(target) = self.pending_force_off.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            self.force_off_machine(&id);
-        }
-        if let Some(target) = self.pending_screen.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            self.selected = Some(id.clone());
-            self.open_screen(&id);
-        }
-        if let Some(target) = self.pending_share.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            let rmhost = self.resolved_tool(Tool::Rmhost);
-            self.agent.send(Op::Share {
-                machine: id,
-                on: true,
-                pairing: false,
-                pairing_seconds: None,
-                rmhost,
-            });
-        }
-        if let Some(target) = self.pending_pair.take()
-            && let Some(m) = self.entry(&target)
-        {
-            let id = m.machine.id.clone();
-            let rmhost = self.resolved_tool(Tool::Rmhost);
-            self.agent.send(Op::Share {
-                machine: id,
-                on: true,
-                pairing: true,
-                pairing_seconds: None,
-                rmhost,
-            });
-        }
-        if let Some(target) = self.pending_accept.take()
-            && let Some(m) = self.entry(&target)
-        {
-            self.agent.send(Op::PairAccept { machine: m.machine.id.clone() });
-        }
-        if let Some(target) = self.pending_decline.take()
-            && let Some(m) = self.entry(&target)
-        {
-            self.agent.send(Op::PairDecline { machine: m.machine.id.clone() });
-        }
-        if let Some(path) = self.pending_import.take() {
-            actions::new_machine::chosen_path(self, actions::new_machine::PathFor::ImportBundle, vec![path]);
-        }
-    }
-
-    fn handle_second_launch(&mut self, ask: SecondLaunchAsk) {
-        self.shell.activate_app();
-        match ask {
-            SecondLaunchAsk::Focus => {}
-            SecondLaunchAsk::Start(name) => {
-                if let Some(m) = self.entry(&name) {
-                    let id = m.machine.id.clone();
-                    self.selected = Some(id.clone());
-                    self.start_machine(&id);
-                }
-            }
-            SecondLaunchAsk::ShutDown(name) => {
-                if let Some(m) = self.entry(&name) {
-                    let id = m.machine.id.clone();
-                    self.shutdown_machine(&id);
-                }
-            }
-            SecondLaunchAsk::ForceOff(name) => {
-                if let Some(m) = self.entry(&name) {
-                    let id = m.machine.id.clone();
-                    self.force_off_machine(&id);
-                }
-            }
-            SecondLaunchAsk::Screen(name) => {
-                if let Some(m) = self.entry(&name) {
-                    let id = m.machine.id.clone();
-                    self.selected = Some(id.clone());
-                    self.open_screen(&id);
-                }
-            }
-            SecondLaunchAsk::Import(path) => {
-                self.pending_import = Some(path);
-                self.run_pending_launch_actions();
-            }
-        }
-    }
-
     pub fn refresh_telemetry_now(&mut self) {
         let dir = self.machines_dir();
+        let paused: Vec<_> =
+            self.machines.iter().filter(|m| m.state == "paused").map(|m| m.machine.id.clone()).collect();
         let tx = self.tx.clone();
         thread::Builder::new()
             .name("telemetry-tick".into())
             .spawn(move || {
-                if let Ok(snap) = telemetry::collect(&dir) {
+                if let Ok(snap) = telemetry::collect_except(&dir, &paused) {
                     let _ = tx.send(AppMsg::Telemetry(snap));
                 }
             })
@@ -803,28 +766,33 @@ impl App {
         self.gpu_info = self.shell.metal_gpu_info();
     }
 
+    fn refresh_visible(&mut self, just_shown: bool) {
+        if just_shown || self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
+            self.last_telemetry_at = Instant::now();
+            self.refresh_telemetry_now();
+        }
+        if just_shown || self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
+            let running: Vec<String> =
+                self.machines.iter().filter(|m| m.is_running()).map(|m| m.machine.id.clone()).collect();
+            // The window can open before the agent's initial list arrives.
+            if !running.is_empty() {
+                self.last_thumb_at = Instant::now();
+            }
+            self.thumbnail_frames.fetch_async(
+                running,
+                self.support_dir.clone(),
+                self.tx.clone(),
+                just_shown,
+                self.print_states,
+            );
+        }
+    }
+
     fn on_tick(&mut self) -> bool {
         self.check_driver_releases(false);
         let mut changed = self.screen.reap();
-        if self.last_telemetry_at.elapsed() >= Duration::from_secs(2) {
-            self.last_telemetry_at = Instant::now();
-            let dir = self.machines_dir();
-            let tx = self.tx.clone();
-            thread::Builder::new()
-                .name("telemetry-tick".into())
-                .spawn(move || {
-                    if let Ok(snap) = telemetry::collect(&dir) {
-                        let _ = tx.send(AppMsg::Telemetry(snap));
-                    }
-                })
-                .ok();
-            self.gpu_info = self.shell.metal_gpu_info();
-        }
-        if self.last_thumb_at.elapsed() >= Duration::from_secs(3) {
-            self.last_thumb_at = Instant::now();
-            let running: Vec<String> =
-                self.machines.iter().filter(|m| m.is_running()).map(|m| m.machine.id.clone()).collect();
-            thumbnails::fetch_async(running, self.support_dir.clone(), self.tx.clone());
+        if self.window_visible {
+            self.refresh_visible(false);
         }
         if self.machines.iter().any(|m| {
             m.state == "starting" && m.starting_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(12))
@@ -852,26 +820,27 @@ impl App {
         crate::view_model::build(self)
     }
 
+    // Keep the one-second cadence for work with a visible deadline. A hidden,
+    // idle app needs only its next driver check or an incoming message.
+    pub(crate) fn next_tick(&self, last: Instant) -> Option<Instant> {
+        if self.window_visible
+            || self.screen.has_children()
+            || self.toast.is_some()
+            || self.machines.iter().any(|m| m.state == "starting")
+        {
+            Some(last + Duration::from_secs(1))
+        } else {
+            self.next_driver_check()
+        }
+    }
+
     /// Runs the app loop until `QuitAfterFired` or channel closes, pushing updated `AppModel`s to GPUI.
     pub fn run_event_loop(
         mut self,
         rx: Receiver<AppMsg>,
-        updates: Sender<AppModel>,
+        updates: flume::Sender<AppModel>,
         quit_after_secs: Option<f64>,
     ) {
-        let tick_tx = self.tx.clone();
-        thread::Builder::new()
-            .name("app-ticker".into())
-            .spawn(move || {
-                loop {
-                    thread::sleep(Duration::from_secs(1));
-                    if tick_tx.send(AppMsg::Tick).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-
         if let Some(secs) = quit_after_secs {
             let qa_tx = self.tx.clone();
             thread::Builder::new()
@@ -884,7 +853,11 @@ impl App {
         }
 
         let _ = updates.send(self.build_model());
-        while let Ok(first) = rx.recv() {
+        let mut last_tick = Instant::now();
+        while let Some(first) = wait_for_message(&rx, self.next_tick(last_tick)) {
+            if matches!(first, AppMsg::Tick) {
+                last_tick = Instant::now();
+            }
             let (mut keep, mut dirty) = self.handle_message(first);
             if keep {
                 while let Ok(next) = rx.try_recv() {
@@ -911,5 +884,17 @@ impl App {
             }
         }
         self.agent.shutdown();
+    }
+}
+
+/// Only a deadline expiry injects a tick. With no deadline, sleep until a sender wakes us.
+pub(crate) fn wait_for_message(rx: &Receiver<AppMsg>, deadline: Option<Instant>) -> Option<AppMsg> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let Some(deadline) = deadline else { return rx.recv().ok() };
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(msg) => Some(msg),
+        Err(RecvTimeoutError::Timeout) => Some(AppMsg::Tick),
+        Err(RecvTimeoutError::Disconnected) => None,
     }
 }

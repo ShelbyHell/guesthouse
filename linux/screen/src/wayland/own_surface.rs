@@ -15,6 +15,7 @@ use crate::frames::dmabuf_feedback::{self, Reading, Tranche};
 use crate::frames::ring::is_dmabuf;
 use crate::frames::screen_frame::Placement;
 use crate::frames::surface_formats::{LINEAR, opaque_twin, pixel_bytes, shm_layout};
+use crate::frames::unlisted::{self, Unlisted};
 use crate::frames::{CpuFrame, RingSyncFds, SlotFrame};
 use crate::wayland::output_colours::{ColourTracker, OutputDescTag};
 use crate::wayland::pacing::{FrameDoneTag, FramePacer};
@@ -70,11 +71,23 @@ pub struct SlotKey {
     pub crop_h: i32,
 }
 
+/// Accepted dmabuf buffer layout used to gate `create_immed` after an async `create` succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DmabufLayout {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u64,
+}
+
 /// User data on `zwp_linux_buffer_params_v1` for non-fatal async `create` replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufferParamTag {
     pub owner: u32,
     pub key: SlotKey,
+    pub layout: DmabufLayout,
 }
 
 /// Marker user data on picture `wl_buffer` objects (buffers are tracked by their `ObjectId`).
@@ -120,6 +133,7 @@ pub struct OwnSurface {
     pub feedback_logged: bool,
     cached_buffers: HashMap<SlotKey, WlBuffer>,
     pending_buffers: HashSet<SlotKey>,
+    accepted_dmabuf_layouts: HashSet<DmabufLayout>,
     pending_slot: Option<PendingSlot>,
     holds: BufferHolds<ObjectId, WlBuffer>,
     cpu_shm: ShmPool,
@@ -133,6 +147,8 @@ pub struct OwnSurface {
     hdr_key: Option<(u32, u32)>,
     hdr_ready: bool,
     pub dmabuf_failed: bool,
+    /// Frames in a layout the compositor doesn't list, which are never asked for.
+    pub unlisted: Unlisted,
     syncobj_mgr: Option<WpLinuxDrmSyncobjManagerV1>,
     syncobj_surface: Option<WpLinuxDrmSyncobjSurfaceV1>,
     sync_timelines: Option<(u32, WpLinuxDrmSyncobjTimelineV1, WpLinuxDrmSyncobjTimelineV1)>,
@@ -216,6 +232,7 @@ impl OwnSurface {
             feedback_logged: false,
             cached_buffers: HashMap::new(),
             pending_buffers: HashSet::new(),
+            accepted_dmabuf_layouts: HashSet::new(),
             pending_slot: None,
             holds: BufferHolds::default(),
             cpu_shm: ShmPool::new(),
@@ -229,6 +246,7 @@ impl OwnSurface {
             hdr_key: None,
             hdr_ready: false,
             dmabuf_failed: false,
+            unlisted: Unlisted::default(),
             syncobj_mgr,
             syncobj_surface: None,
             sync_timelines: None,
@@ -273,14 +291,16 @@ impl OwnSurface {
         self.sync_timelines = Some((fds.generation, acq, rel));
     }
 
+    /// Updates subsurface position and viewport destination, returning `true` if a live surface changed.
     pub fn place(
         &mut self,
         p: Placement,
         compositor: &WlCompositor,
         qh: &QueueHandle<impl Dispatch<wayland_client::protocol::wl_region::WlRegion, ()> + 'static>,
-    ) {
+    ) -> bool {
+        let had = self.last_placement.is_some();
         if self.last_placement == Some(p) {
-            return;
+            return false;
         }
         self.last_placement = Some(p);
         let pos = (p.x.round() as i32, p.y.round() as i32);
@@ -296,6 +316,7 @@ impl OwnSurface {
         opaque.add(0, 0, p.width.max(1), p.height.max(1));
         self.surface.set_opaque_region(Some(&opaque));
         opaque.destroy();
+        had
     }
 
     /// Returns `true` once after `subsurface.set_position` changed so the caller commits parent.
@@ -334,6 +355,11 @@ impl OwnSurface {
     {
         let d = slot.descriptor;
         let is_dma = is_dmabuf(&slot.file);
+        if is_dma && !self.feedback_accepts(d.format.fourcc, d.format.modifier) {
+            self.unlisted.came(d.format, Instant::now());
+            return Ok(false);
+        }
+        self.unlisted.listed();
         self.place(placement, compositor, qh);
 
         // Byte-offset cropping (`cut_rect`) is only valid for CPU `wl_shm` slots; dmabufs (both
@@ -369,22 +395,31 @@ impl OwnSurface {
         let wl_buf = if let Some(buf) = self.cached_buffers.get(&key) {
             buf.clone()
         } else if is_dma {
-            if !self.pending_buffers.contains(&key) {
-                let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
-                request_dmabuf_buffer(
-                    dm,
-                    &slot.file,
-                    d,
-                    cut_rect,
-                    BufferParamTag { owner: self.owner, key },
-                    qh,
-                )?;
-                self.pending_buffers.insert(key);
+            let dm = dmabuf.ok_or("no zwp_linux_dmabuf_v1")?;
+            let layout = DmabufLayout {
+                fourcc: d.format.fourcc,
+                modifier: d.format.modifier,
+                width: d.width,
+                height: d.height,
+                stride: d.stride,
+                offset: d.offset,
+            };
+            let use_immed = dm.version() >= 2 && self.accepted_dmabuf_layouts.contains(&layout);
+            let tag = BufferParamTag { owner: self.owner, key, layout };
+            if !use_immed && self.pending_buffers.contains(&key) {
+                self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
+                return Ok(false);
             }
-            // Hold the newest pending slot so it commits immediately on `Event::Created` even on
-            // an idle static desktop where no second frame arrives.
-            self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
-            return Ok(false);
+            if let Some(buf) = create_dmabuf_buffer(dm, &slot.file, d, cut_rect, tag, use_immed, qh)? {
+                self.cached_buffers.insert(key, buf.clone());
+                buf
+            } else {
+                self.pending_buffers.insert(key);
+                // Hold the newest pending slot so it commits immediately on `Event::Created` even on
+                // an idle static desktop where no second frame arrives.
+                self.pending_slot = Some(PendingSlot { key, slot, crop, cut_rect, sdr_nits: guest_sdr_nits });
+                return Ok(false);
+            }
         } else {
             let shm = shm.ok_or("no wl_shm")?;
             let buf = create_shm_slot_buffer(shm, &slot.file, d, cut_rect, qh)?;
@@ -576,8 +611,13 @@ impl OwnSurface {
             }
             self.hdr_ready = false;
             self.hdr_key = Some((peak, ref_white));
-            self.hdr_desc =
-                colour.create_hdr_description(peak, ref_white, qh, OutputDescTag::SurfaceHdr(self.owner));
+            self.hdr_desc = colour.create_hdr_description(
+                peak,
+                ref_white,
+                colour.screen_ref_for(active_output),
+                qh,
+                OutputDescTag::SurfaceHdr(self.owner),
+            );
         }
         if self.hdr_ready
             && !self.last_hdr
@@ -637,6 +677,7 @@ impl OwnSurface {
         match event {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 self.pending_buffers.remove(&tag.key);
+                self.accepted_dmabuf_layouts.insert(tag.layout);
                 if let Some(old) = self.cached_buffers.insert(tag.key, buffer) {
                     let id = old.id();
                     if let Some(dead) = self.holds.retire(id, old) {
@@ -732,15 +773,17 @@ impl OwnSurface {
         )
     }
 
-    /// Returns whether the compositor's dmabuf feedback accepts the given `(fourcc, modifier)`.
+    /// What there is to say about frames the compositor doesn't list. Once they have stayed too long, the
+    /// surface counts as refused, so its owner falls back.
+    pub fn settle_unlisted(&mut self, now: Instant) -> Option<unlisted::Note> {
+        let note = self.unlisted.settle(now)?;
+        self.dmabuf_failed |= note.gave_up;
+        Some(note)
+    }
+
+    /// Whether the compositor lists a frame of this format and layout for this surface.
     pub fn feedback_accepts(&self, fourcc: u32, modifier: u64) -> bool {
-        if self.last_tranches.is_empty() {
-            return true;
-        }
-        let opaque = opaque_twin(fourcc);
-        self.last_tranches
-            .iter()
-            .any(|t| t.formats.contains(&(opaque, modifier)) || t.formats.contains(&(fourcc, modifier)))
+        dmabuf_feedback::lists(&self.last_tranches, fourcc, modifier)
     }
 
     pub fn hide(&mut self) {
@@ -752,6 +795,7 @@ impl OwnSurface {
     pub fn release_all(&mut self) {
         self.pending_buffers.clear();
         self.pending_slot = None;
+        self.accepted_dmabuf_layouts.clear();
         for (_, buf) in self.cached_buffers.drain() {
             buf.destroy();
         }
@@ -795,16 +839,17 @@ impl Drop for OwnSurface {
     }
 }
 
-fn request_dmabuf_buffer<D>(
+fn create_dmabuf_buffer<D>(
     dmabuf: &ZwpLinuxDmabufV1,
     file: &std::os::fd::OwnedFd,
     d: Descriptor,
     crop: Option<Crop>,
     tag: BufferParamTag,
+    use_immed: bool,
     qh: &QueueHandle<D>,
-) -> Result<(), &'static str>
+) -> Result<Option<WlBuffer>, &'static str>
 where
-    D: Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> + 'static,
+    D: Dispatch<ZwpLinuxBufferParamsV1, BufferParamTag> + Dispatch<WlBuffer, PictureTag> + 'static,
 {
     let params = dmabuf.create_params(qh, tag);
     let (offset, width, height) = if let Some(c) = crop
@@ -822,9 +867,17 @@ where
     let mod_hi = (d.format.modifier >> 32) as u32;
     let mod_lo = d.format.modifier as u32;
     params.add(file.as_fd(), 0, offset, d.stride, mod_hi, mod_lo);
-    // Async non-fatal `create` so compositor refusal emits `Event::Failed` instead of protocol error 7.
-    params.create(width, height, opaque_twin(d.format.fourcc), zwp_linux_buffer_params_v1::Flags::empty());
-    Ok(())
+    let format = opaque_twin(d.format.fourcc);
+    let flags = zwp_linux_buffer_params_v1::Flags::empty();
+    if use_immed {
+        let buf = params.create_immed(width, height, format, flags, qh, PictureTag);
+        params.destroy();
+        Ok(Some(buf))
+    } else {
+        // Async non-fatal `create` so compositor refusal emits `Event::Failed` instead of protocol error 7.
+        params.create(width, height, format, flags);
+        Ok(None)
+    }
 }
 
 fn create_shm_slot_buffer<D>(

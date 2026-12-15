@@ -3,7 +3,7 @@
 //! `machine.json` with the machine's settings. The store lists what is there and works out what
 //! starting a machine needs from it.
 
-use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, Graphics, InstallerBoot, Launch};
+use crate::launch::{DEFAULT_MODES, DEFAULT_SCALE, InstallerBoot, Launch};
 use guesthouse_state_core::common::State;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -65,6 +65,8 @@ struct Settings {
     memory_mb: u64,
     disk: String,
     #[serde(default)]
+    disk_flush: crate::launch::DiskFlush,
+    #[serde(default)]
     frames: Option<String>,
     #[serde(default)]
     qmp: Option<String>,
@@ -75,9 +77,15 @@ struct Settings {
     firmware_vars: Option<String>,
     #[serde(default)]
     stick: Option<String>,
+    /// Keep a serial console available after a manual Linux install, even without the ISO.
+    #[serde(default)]
+    manual_linux: bool,
     /// Set only while a machine is being installed.
     #[serde(default)]
     installer: Option<String>,
+    /// An ISO chosen in Storage, independent of the installer's boot media.
+    #[serde(default)]
+    disc: Option<String>,
     #[serde(default)]
     answer_disc: Option<String>,
     /// The installer's kernel and initrd, taken from its disc, and its kernel line: set only
@@ -88,8 +96,6 @@ struct Settings {
     installer_initrd: Option<String>,
     #[serde(default)]
     installer_command_line: Option<String>,
-    #[serde(default)]
-    option_rom: Option<String>,
     #[serde(default)]
     modes: Option<Vec<String>>,
     /// Off unless the person turned it on: nothing listens for other devices by default.
@@ -106,38 +112,39 @@ struct Settings {
     /// Whether the machine starts when Guesthouse opens at login.
     #[serde(default)]
     start_with_pc: bool,
-    /// Where the graphics device lives. A file without the key means the guarded path, which is
-    /// what every machine is meant to use; `qemu` is chosen on purpose.
+    /// Hold a running guest while the Mac sleeps. Off unless explicitly requested.
     #[serde(default)]
-    graphics: Graphics,
+    pause_on_sleep: bool,
     #[serde(default)]
     remote_port: Option<u16>,
     /// A Linux machine's processors in x86's memory ordering (`launch::ACCEL_TSO`), which FEX's
-    /// x86 programs then run without ordering of their own. Off without the key; no window sets
-    /// it yet.
+    /// x86 programs then run without ordering of their own. Off without the key; the app's
+    /// Processor & Memory card sets it (`set_tso`).
     #[serde(default)]
     tso: bool,
-    /// A Linux machine's way to the GPU, `pvg` or `kosm` (`guest_graphics`). Without the key the
-    /// guest is told nothing and keeps its own; a value that is neither stops the start.
+    /// Ask for a larger MTU on the private link between a Linux guest and QEMU.
     #[serde(default)]
-    guest_graphics: Option<String>,
+    large_mtu: bool,
     /// A Linux machine gives the memory its guest has free back to the Mac
-    /// (`launch::BALLOON_DEVICE`). Off without the key; no window sets it yet.
+    /// (`launch::BALLOON_DEVICE`). Off without the key; the app's Processor & Memory card sets it
+    /// (`set_memory_give_back`).
     #[serde(default)]
     memory_give_back: bool,
-    /// A Windows or Linux machine's explicit graphics device: `pvg`, Apple's device, or `kosm`, Kosmodrom's part
-    /// alone. Windows defaults to the hybrid device. Any other value stops the start.
-    #[serde(default)]
-    graphics_device: Option<String>,
-    /// Device preferred by the Windows installer for the package on its install media.
-    #[serde(default)]
-    default_graphics_device: Option<String>,
     /// Host folder shared with this machine, or absent for none.
     #[serde(default)]
     shared_folder: Option<String>,
     /// Whether the guest can only read the shared folder.
     #[serde(default)]
-    shared_folder_read_only: bool,
+    shared_folder_read_only: Option<bool>,
+    /// Opt in to the experimental Mac VirtIO-FS device.
+    #[serde(default)]
+    shared_folder_virtiofs: bool,
+    /// Only an explicit Read Only change on an existing VirtIO-FS share sets this.
+    #[serde(default)]
+    shared_folder_virtiofs_write: Option<VirtioFsFolder>,
+    /// Access to dotfiles is independent of permission to write.
+    #[serde(default)]
+    shared_folder_virtiofs_project: Option<VirtioFsFolder>,
     /// Whether each start runs on disposable APFS clones without keeping changes.
     #[serde(default)]
     throwaway: bool,
@@ -147,7 +154,7 @@ struct Settings {
     /// Optional custom directory where the main disk image was stored.
     #[serde(default)]
     disk_folder: Option<String>,
-    /// Extra virtual NVMe disks attached to this machine.
+    /// Extra virtual disks attached to this machine.
     #[serde(default)]
     extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     /// Networking mode, port forwards, and optional custom MAC.
@@ -164,6 +171,29 @@ struct Settings {
     allow_mcp: bool,
 }
 
+/// Bind permission to the selected directory even if a symlink is retargeted or the
+/// directory is replaced while the machine is off.
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct VirtioFsFolder {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl VirtioFsFolder {
+    fn resolve(folder: &str) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(folder).map_err(|e| e.to_string())?;
+        let metadata = path.metadata().map_err(|e| e.to_string())?;
+        // SAFETY: getuid reads the calling process's real user ID without arguments.
+        let owner = unsafe { libc::getuid() };
+        if !metadata.is_dir() || path.to_str().is_none() || metadata.uid() != owner {
+            return Err("Choose a folder owned by your Mac account with a UTF-8 path.".into());
+        }
+        Ok(Self { path, device: metadata.dev(), inode: metadata.ino() })
+    }
+}
+
 #[derive(Serialize, Debug, PartialEq, Eq)]
 pub struct Machine {
     /// The machine's folder name, which names it to the agent and in its run folder.
@@ -173,6 +203,7 @@ pub struct Machine {
     pub cores: u32,
     pub memory_mb: u64,
     pub disk: String,
+    pub disk_flush: crate::launch::DiskFlush,
     /// The bootstrap name the machine's screen is published under, if it has one.
     pub frames: Option<String>,
     /// The QMP socket that takes the machine's input, if it has one.
@@ -198,21 +229,24 @@ pub struct Machine {
     pub sound: bool,
     /// Whether the machine starts when Guesthouse opens at login (`start_with_pc`, off unless turned on).
     pub start_with_pc: bool,
-    /// `guarded` (the graphics process behind QEMU's pvg-fwd) or `qemu` (QEMU's own device).
-    pub graphics: String,
-    /// A Linux machine's way to the GPU as its file says (`guest_graphics`), if it says one.
-    pub guest_graphics: Option<String>,
     /// Whether a Linux machine gives its guest's free memory back to the Mac (`memory_give_back`):
     /// its start then needs less memory free than its whole size.
     pub memory_give_back: bool,
-    /// A Windows or Linux machine's graphics device as its file says (`graphics_device`), if it says one.
-    pub graphics_device: Option<String>,
+    /// Whether a Linux machine's processors run in x86's memory ordering from its next start (`tso`).
+    pub tso: bool,
+    pub pause_on_sleep: bool,
     /// The port the screen is shared on, once one has been chosen for this machine.
     pub remote_port: Option<u16>,
     /// Host folder shared with this machine, if set.
     pub shared_folder: Option<String>,
     /// Whether the shared folder is read-only to the guest.
     pub shared_folder_read_only: bool,
+    /// Whether a Linux guest uses VirtIO-FS instead of 9p.
+    pub shared_folder_virtiofs: bool,
+    /// Whether this VirtIO-FS folder exposes project files to the guest.
+    pub shared_folder_project_files: bool,
+    #[serde(skip)]
+    pub(crate) virtiofs_folder: Option<VirtioFsFolder>,
     /// WebDAV URL inside Windows (`http://10.0.2.4/<key>/`) when sharing is set up.
     pub share_address: Option<String>,
     /// Whether each start runs on disposable clones so disk/NVRAM changes are discarded on stop.
@@ -223,7 +257,7 @@ pub struct Machine {
     pub auto_snapshot: bool,
     /// Optional custom directory where the main disk image was stored.
     pub disk_folder: Option<String>,
-    /// Extra virtual NVMe disks attached to this machine (paths resolved).
+    /// Extra virtual disks attached to this machine (paths resolved).
     pub extra_disks: Vec<crate::extra_disks::ExtraDisk>,
     /// Networking mode, port forwards, and optional custom MAC.
     pub network: crate::network::NetworkSettings,
@@ -239,6 +273,17 @@ pub struct Machine {
     pub allow_mcp: bool,
     #[serde(skip)]
     pub launch: Option<Launch>,
+}
+
+impl Machine {
+    /// Check the directory again when applying a choice made against an earlier listing.
+    pub(crate) fn virtiofs_path(&self, folder: &str) -> Result<PathBuf, String> {
+        let current = VirtioFsFolder::resolve(folder)?;
+        if self.virtiofs_folder.as_ref() != Some(&current) {
+            return Err("The shared folder changed. Check the folder and try again.".into());
+        }
+        Ok(current.path)
+    }
 }
 
 /// A folder that looked like a machine but could not be read, and why.
@@ -296,13 +341,23 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         ),
         None => (settings.frames, settings.qmp),
     };
-    // Only a Linux machine has a way to the GPU.
-    let guest_graphics = settings.guest_graphics.filter(|_| settings.kind == crate::launch::LINUX);
     let memory_give_back = settings.kind == crate::launch::LINUX && settings.memory_give_back;
-    let graphics_device = settings
-        .graphics_device
-        .filter(|_| matches!(settings.kind.as_str(), crate::launch::LINUX | crate::launch::WINDOWS));
+    let tso = settings.kind == crate::launch::LINUX && settings.tso;
     let shared_folder = settings.shared_folder.filter(|path| !path.is_empty());
+    let virtiofs_folder = shared_folder
+        .as_deref()
+        .filter(|_| settings.shared_folder_virtiofs && settings.kind == crate::launch::LINUX)
+        .and_then(|path| VirtioFsFolder::resolve(path).ok());
+    let shared_folder_project_files =
+        virtiofs_folder.is_some() && virtiofs_folder == settings.shared_folder_virtiofs_project;
+    let shared_folder_read_only = if settings.shared_folder_virtiofs {
+        settings.shared_folder_read_only != Some(false)
+            || virtiofs_folder.is_none()
+            || virtiofs_folder != settings.shared_folder_virtiofs_write
+    } else {
+        // A leftover VirtIO-FS grant cannot authorize a different transport.
+        settings.shared_folder_virtiofs_write.is_some() || settings.shared_folder_read_only.unwrap_or(false)
+    };
     let share_address = if shared_folder.is_some() && settings.kind == crate::launch::WINDOWS {
         crate::share::existing_share_key(folder).map(|key| guesthouse_share_core::share_address(&key))
     } else {
@@ -313,11 +368,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
     let extra_disks = settings
         .extra_disks
         .into_iter()
-        .map(|d| crate::extra_disks::ExtraDisk {
-            path: resolve(folder, &d.path).display().to_string(),
-            label: d.label,
-            read_only: d.read_only,
-        })
+        .map(|d| crate::extra_disks::ExtraDisk { path: resolve(folder, &d.path).display().to_string(), ..d })
         .collect();
     let remote_access = crate::guest_manage::read_remote_access(folder);
     Ok(Machine {
@@ -327,6 +378,7 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         cores: settings.cores,
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk).display().to_string(),
+        disk_flush: settings.disk_flush,
         frames,
         qmp,
         clipboard: launch
@@ -345,13 +397,15 @@ fn read_machine(folder: &Path) -> Result<Machine, String> {
         clipboard_shared: settings.clipboard,
         sound: settings.sound,
         start_with_pc: settings.start_with_pc,
-        graphics: settings.graphics.name().to_string(),
-        guest_graphics,
         memory_give_back,
-        graphics_device,
+        tso,
+        pause_on_sleep: settings.pause_on_sleep,
         remote_port: settings.remote_port,
         shared_folder,
-        shared_folder_read_only: settings.shared_folder_read_only,
+        shared_folder_read_only,
+        shared_folder_virtiofs: settings.shared_folder_virtiofs,
+        shared_folder_project_files,
+        virtiofs_folder,
         share_address,
         throwaway: settings.throwaway,
         delete_when_stopped,
@@ -375,6 +429,12 @@ pub(crate) fn update_settings_json(
     edit: impl FnOnce(&mut serde_json::Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let machine = find(machines, id)?;
+    // The JSON file itself is replaced on every write, so edits through here take turns on the
+    // machine's folder: a second one waits for the first instead of writing back what it read
+    // before the first was written. `edit` must not call this again for the same machine.
+    let folder =
+        fs::File::open(&machine.folder).map_err(|e| format!("Cannot open {}: {e}", machine.folder))?;
+    folder.lock().map_err(|e| format!("Cannot lock {} for a settings change: {e}", machine.name))?;
     let file = Path::new(&machine.folder).join(MACHINE_FILE);
     let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
@@ -388,6 +448,108 @@ pub(crate) fn update_settings_json(
 pub fn set_allow_mcp(machines: &Path, id: &str, on: bool) -> Result<(), String> {
     update_settings_json(machines, id, |settings| {
         settings["allow_mcp"] = on.into();
+        Ok(())
+    })
+}
+
+mod linux_switches;
+pub use linux_switches::{set_memory_give_back, set_tso};
+
+/// A larger link is meaningful only on Linux with QEMU user networking.
+pub fn set_large_mtu(machines: &Path, id: &str, on: bool) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["network"]["mode"].as_str().is_some_and(|mode| mode != "nat")
+        {
+            return Err("Large MTU requires a Linux machine on Shared (NAT).".into());
+        }
+        settings["large_mtu"] = on.into();
+        Ok(())
+    })
+}
+
+/// Select the transport without changing the existing folder or increasing its permissions.
+pub fn set_share_virtiofs(machines: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    update_settings_json(machines, id, |settings| {
+        if enabled {
+            if settings["kind"] != crate::launch::LINUX
+                || settings["shared_folder_read_only"] != true
+                || settings["shared_folder"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("Choose a shared folder on a Linux machine and turn on Read Only first.".into());
+            }
+            settings["shared_folder_virtiofs"] = true.into();
+        } else if settings["shared_folder_virtiofs"] == true
+            || !settings["shared_folder_virtiofs_write"].is_null()
+        {
+            // A VirtIO-FS grant does not authorize writes through 9p.
+            settings["shared_folder_read_only"] = true.into();
+        }
+        if let Some(fields) = settings.as_object_mut() {
+            if !enabled {
+                fields.remove("shared_folder_virtiofs");
+            }
+            if !enabled || !machine.shared_folder_virtiofs {
+                fields.remove("shared_folder_virtiofs_project");
+            }
+            fields.remove("shared_folder_virtiofs_write");
+        }
+        Ok(())
+    })
+}
+
+/// Change access for the folder shown to the user. Choosing a folder never grants
+/// VirtIO-FS writes, even when the previous folder was writable.
+pub fn set_share_read_only(machines: &Path, machine: &Machine, read_only: bool) -> Result<(), String> {
+    if !machine.shared_folder_virtiofs {
+        return set_shared_folder(machines, &machine.id, machine.shared_folder.as_deref(), read_only);
+    }
+    set_virtiofs_grant(machines, machine, Grant::Write, !read_only)
+}
+
+/// Expose dotfiles only on an existing VirtIO-FS share, without changing Read Only.
+pub fn set_share_project_files(machines: &Path, machine: &Machine, enabled: bool) -> Result<(), String> {
+    if !machine.shared_folder_virtiofs {
+        return Err("Turn on VirtIO-FS before changing Project Files.".into());
+    }
+    set_virtiofs_grant(machines, machine, Grant::ProjectFiles, enabled)
+}
+
+enum Grant {
+    Write,
+    ProjectFiles,
+}
+
+fn set_virtiofs_grant(machines: &Path, machine: &Machine, grant: Grant, enabled: bool) -> Result<(), String> {
+    let key = match grant {
+        Grant::Write => "shared_folder_virtiofs_write",
+        Grant::ProjectFiles => "shared_folder_virtiofs_project",
+    };
+    let folder = machine.shared_folder.as_deref().ok_or("Choose a shared folder first.")?;
+    let current = find(machines, &machine.id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &current)?;
+    update_settings_json(machines, &machine.id, |settings| {
+        if settings["kind"] != crate::launch::LINUX
+            || settings["shared_folder_virtiofs"] != true
+            || settings["shared_folder"] != folder
+        {
+            return Err("The shared folder settings changed. Check the folder and try again.".into());
+        }
+        if enabled {
+            machine.virtiofs_path(folder)?;
+            let all = list(machines).map_err(|e| e.to_string())?;
+            if let Some(problem) = crate::share::share_problem(machines.parent(), &all.machines, folder) {
+                return Err(problem);
+            }
+            settings[key] = serde_json::to_value(&machine.virtiofs_folder).map_err(|e| e.to_string())?;
+        } else if let Some(fields) = settings.as_object_mut() {
+            fields.remove(key);
+        }
+        if matches!(grant, Grant::Write) {
+            settings["shared_folder_read_only"] = (!enabled).into();
+        }
         Ok(())
     })
 }
@@ -412,11 +574,19 @@ pub fn set_shared_folder(
     let text = fs::read_to_string(&file).map_err(|e| format!("Cannot read {MACHINE_FILE}: {e}"))?;
     let mut settings: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{MACHINE_FILE} is not valid: {e}"))?;
-    match clean {
-        Some(folder) => settings["shared_folder"] = folder.into(),
-        None => settings["shared_folder"] = serde_json::Value::Null,
+    let virtiofs = settings["shared_folder_virtiofs"] == true;
+    if virtiofs {
+        crate::snapshots::refuse_unless_stopped(machines, &machine)?;
     }
-    settings["shared_folder_read_only"] = read_only.into();
+    settings["shared_folder"] = clean.into();
+    if let Some(fields) = settings.as_object_mut() {
+        if clean.is_none() {
+            fields.remove("shared_folder_virtiofs");
+        }
+        fields.remove("shared_folder_virtiofs_write");
+        fields.remove("shared_folder_virtiofs_project");
+    }
+    settings["shared_folder_read_only"] = (virtiofs || read_only).into();
     guesthouse_basics::json_file::write_json(&file, &settings)
         .map_err(|e| format!("Cannot write {MACHINE_FILE}: {e}"))?;
     if clean.is_some() && machine.kind == crate::launch::WINDOWS {
@@ -516,7 +686,11 @@ pub fn remember_screen_mode(folder: &Path, _kind: &str, mode: &str) -> io::Resul
     if !is_mode(mode) {
         return Ok(());
     }
-    fs::write(folder.join(SCREEN_MODE_FILE), format!("{mode}\n"))
+    // Through a file beside it renamed over it, so an agent starting the machine meanwhile reads
+    // the old mode or the new one, never half of one.
+    let next = folder.join(format!("{SCREEN_MODE_FILE}.new"));
+    fs::write(&next, format!("{mode}\n"))?;
+    fs::rename(&next, folder.join(SCREEN_MODE_FILE))
 }
 
 /// What starting needs, when the machine names its firmware files.
@@ -526,7 +700,6 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
     let run_dir = run_folder(folder.parent()?, id);
     let modes = settings.modes.clone().unwrap_or_else(|| default_modes(folder));
     Some(Launch {
-        graphics: settings.graphics,
         kind: settings.kind.clone(),
         // The app says Sharp or Standard when it starts the machine.
         scale: DEFAULT_SCALE,
@@ -537,38 +710,25 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         sound_on: settings.sound,
         // Asked for here; the agent leaves it off when its QEMU does not know it.
         tso: settings.kind == crate::launch::LINUX && settings.tso,
-        guest_graphics: settings.guest_graphics.clone().filter(|_| settings.kind == crate::launch::LINUX),
+        large_mtu: settings.kind == crate::launch::LINUX
+            && settings.network.mode == crate::network::NetworkMode::Nat
+            && settings.large_mtu,
         memory_give_back: settings.kind == crate::launch::LINUX && settings.memory_give_back,
-        // Kept whole, so the start can refuse it where it does not belong.
-        graphics_device: settings.graphics_device.clone(),
-        kosm_device: settings.graphics == Graphics::Guarded
-            && match settings.kind.as_str() {
-                crate::launch::WINDOWS => crate::graphics_device::windows_wanted(
-                    folder,
-                    settings.graphics_device.as_deref(),
-                    settings.default_graphics_device.as_deref(),
-                ),
-                crate::launch::LINUX => crate::graphics_device::wanted_in(
-                    folder,
-                    settings.graphics_device.as_deref(),
-                    settings.guest_graphics.as_deref(),
-                    settings.installer.is_some(),
-                ),
-                _ => false,
-            },
         kosm_rom: Some(folder.join(crate::launch::KOSM_ROM_FILE)).filter(|rom| rom.is_file()),
         host_socket: run_dir.join("host.sock"),
         host_control: run_dir.join("control.sock"),
         cores: settings.cores,
         memory_mb: settings.memory_mb,
         disk: resolve(folder, &settings.disk),
+        disk_flush: settings.disk_flush,
         firmware_code: resolve(folder, code),
         firmware_vars: resolve(folder, vars),
         stick: settings.stick.as_deref().map(|path| resolve(folder, path)),
+        disc: settings.disc.as_deref().map(|path| resolve(folder, path)),
+        manual_linux: settings.kind == crate::launch::LINUX && settings.manual_linux,
         installer: settings.installer.as_deref().map(|path| resolve(folder, path)),
         answer_disc: settings.answer_disc.as_deref().map(|path| resolve(folder, path)),
         installer_boot: installer_boot(folder, settings),
-        option_rom: settings.option_rom.as_deref().map(|path| resolve(folder, path)),
         modes,
         frame_name: format!("guesthouse.{id}"),
         control_socket: run_dir.join("qmp.sock"),
@@ -576,6 +736,8 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
         remote_socket: run_dir.join("remote.sock"),
         clipboard_socket: run_dir.join("clip.sock"),
         guest_agent_socket: run_dir.join("agent.sock"),
+        app_windows_socket: (settings.kind == crate::launch::WINDOWS && folder.join("app-windows").is_file())
+            .then(|| run_dir.join("apps.sock")),
         shared_folder: None,
         extra_disks: settings
             .extra_disks
@@ -583,6 +745,7 @@ fn launch_for(folder: &Path, id: &str, settings: &Settings) -> Option<Launch> {
             .map(|d| crate::launch::ExtraDiskLaunch {
                 path: resolve(folder, &d.path),
                 read_only: d.read_only,
+                controller: d.controller,
             })
             .collect(),
         network: settings.network.clone(),
@@ -610,382 +773,37 @@ pub fn find(machines: &Path, id: &str) -> Result<Machine, String> {
     read_machine(&folder)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_run_folder_and_the_one_above_it_are_this_users_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("gh-run-mode-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let run = base.join("Run").join("win");
-        // As an older version left them: open to everyone.
-        fs::create_dir_all(&run).unwrap();
-        fs::set_permissions(base.join("Run"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
-        make_run_folder_private(&run).unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&run), RUN_FOLDER_MODE);
-        assert_eq!(mode(&base.join("Run")), RUN_FOLDER_MODE);
-        let _ = fs::remove_dir_all(base);
-    }
-
-    use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// A fresh empty folder for one test, under the system's temporary folder, removed when the
-    /// test ends.
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    impl std::ops::Deref for Scratch {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    fn scratch() -> Scratch {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let name =
-            format!("guesthouse-store-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Scratch(path)
-    }
-
-    fn add_machine(store: &Path, folder: &str, json: &str) {
-        let path = store.join(folder);
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join(MACHINE_FILE), json).unwrap();
-    }
-
-    fn settings(name: &str) -> String {
-        format!(
-            r#"{{"name": "{name}", "kind": "windows", "cores": 4, "memory_mb": 8192, "disk": "/disks/{name}.img"}}"#
-        )
-    }
-
-    #[test]
-    fn missing_folder_is_empty() {
-        let store = scratch();
-        assert_eq!(list(&store.join("not-there")).unwrap(), Listing::default());
-    }
-
-    #[test]
-    fn reads_a_machine_as_stopped() {
-        let store = scratch();
-        add_machine(&store, "win", &settings("Windows 11"));
-        let listing = list(&store).unwrap();
-        assert!(listing.skipped.is_empty());
-        let machine = &listing.machines[0];
-        assert_eq!(machine.name, "Windows 11");
-        assert_eq!(machine.kind, "windows");
-        assert_eq!(machine.cores, 4);
-        assert_eq!(machine.memory_mb, 8192);
-        assert_eq!(machine.disk, "/disks/Windows 11.img");
-        assert_eq!(machine.state, State::Off);
-        assert_eq!(machine.frames, None);
-        assert_eq!(machine.qmp, None);
-        assert_eq!(machine.clipboard, None, "a machine the agent does not start has no port");
-        assert_eq!(machine.folder, store.join("win").display().to_string());
-    }
-
-    #[test]
-    fn reads_screen_and_input() {
-        let store = scratch();
-        add_machine(
-            &store,
-            "win",
-            r#"{"name": "W", "kind": "windows", "cores": 4, "memory_mb": 8192, "disk": "/d.img",
-                "frames": "rmhost.frames", "qmp": "/run/rmhost-qmp.sock"}"#,
-        );
-        let listing = list(&store).unwrap();
-        let machine = &listing.machines[0];
-        assert_eq!(machine.frames.as_deref(), Some("rmhost.frames"));
-        assert_eq!(machine.qmp.as_deref(), Some("/run/rmhost-qmp.sock"));
-        let json = serde_json::to_value(&listing).unwrap();
-        assert_eq!(json["machines"][0]["frames"], "rmhost.frames");
-        assert_eq!(json["machines"][0]["qmp"], "/run/rmhost-qmp.sock");
-    }
-
-    #[test]
-    fn missing_screen_and_input_cross_as_null() {
-        let store = scratch();
-        add_machine(&store, "win", &settings("Win"));
-        let json = serde_json::to_value(list(&store).unwrap()).unwrap();
-        assert!(json["machines"][0]["frames"].is_null());
-        assert!(json["machines"][0]["qmp"].is_null());
-    }
-
-    #[test]
-    fn sorts_by_name() {
-        let store = scratch();
-        add_machine(&store, "a", &settings("Zed"));
-        add_machine(&store, "b", &settings("Alpha"));
-        let names: Vec<_> = list(&store).unwrap().machines.into_iter().map(|m| m.name).collect();
-        assert_eq!(names, ["Alpha", "Zed"]);
-    }
-
-    #[test]
-    fn skips_broken_and_empty_folders_but_keeps_the_rest() {
-        let store = scratch();
-        add_machine(&store, "good", &settings("Good"));
-        add_machine(&store, "broken", "{ not json");
-        add_machine(&store, "short", r#"{"name": "Short"}"#);
-        fs::create_dir_all(store.join("empty")).unwrap();
-        let listing = list(&store).unwrap();
-        assert_eq!(listing.machines.len(), 1);
-        assert_eq!(listing.machines[0].name, "Good");
-        let skipped: Vec<_> = listing.skipped.iter().map(|s| s.folder.clone()).collect();
-        let expected: Vec<_> =
-            ["broken", "empty", "short"].iter().map(|f| store.join(f).display().to_string()).collect();
-        assert_eq!(skipped, expected);
-        assert!(listing.skipped[1].reason.starts_with("cannot read"));
-    }
-
-    #[test]
-    fn ignores_plain_files() {
-        let store = scratch();
-        fs::write(store.join(".DS_Store"), b"").unwrap();
-        assert_eq!(list(&store).unwrap(), Listing::default());
-    }
-
-    #[test]
-    fn listing_serialises_with_state_in_lowercase() {
-        let store = scratch();
-        add_machine(&store, "win", &settings("Win"));
-        let json = serde_json::to_value(list(&store).unwrap()).unwrap();
-        assert_eq!(json["machines"][0]["state"], "off");
-        assert_eq!(json["skipped"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn an_installer_kernel_is_read_only_with_both_its_files() {
-        let store = scratch();
-        let machines = store.join("Machines");
-        let file = |extra: &str| {
-            format!(
-                r#"{{"name": "U", "kind": "linux", "cores": 4, "memory_mb": 3072, "disk": "disk.img",
-                    "firmware_code": "code.fd", "firmware_vars": "vars.fd"{extra}}}"#
-            )
-        };
-        add_machine(
-            &machines,
-            "u",
-            &file(
-                r#", "installer_kernel": "boot/vmlinuz", "installer_initrd": "boot/initrd",
-                    "installer_command_line": "autoinstall ---""#,
-            ),
-        );
-        add_machine(&machines, "v", &file(r#", "installer_kernel": "boot/vmlinuz""#));
-        let listing = list(&machines).unwrap().machines;
-        let boot = listing[0].launch.as_ref().unwrap().installer_boot.clone();
-        assert_eq!(
-            boot,
-            Some(InstallerBoot {
-                kernel: machines.join("u/boot/vmlinuz"),
-                initrd: machines.join("u/boot/initrd"),
-                command_line: "autoinstall ---".into(),
-            })
-        );
-        assert_eq!(listing[1].launch.as_ref().unwrap().installer_boot, None);
-    }
-
-    #[test]
-    fn a_machine_with_firmware_files_can_be_started_and_gets_its_screen_and_input_names() {
-        let store = scratch();
-        add_machine(
-            &store.join("Machines"),
-            "win",
-            r#"{"name": "W", "kind": "windows", "cores": 4, "memory_mb": 6144, "disk": "win.img",
-                "firmware_code": "code.fd", "firmware_vars": "/abs/vars.fd",
-                "stick": "stick.img", "option_rom": "pvgfb.rom", "modes": ["1024x768@60"]}"#,
-        );
-        let machines = store.join("Machines");
-        let machine = list(&machines).unwrap().machines.remove(0);
-        assert!(machine.startable);
-        assert_eq!(machine.id, "win");
-        let run = store.join("Run/win");
-        assert_eq!(machine.frames.as_deref(), Some("guesthouse.win"));
-        assert_eq!(machine.qmp, Some(run.join("input.sock").display().to_string()));
-        assert_eq!(machine.modes, ["1024x768@60"]);
-        // The app gives a Windows machine the clipboard's port, as it does a Linux one.
-        assert_eq!(machine.clipboard, Some(run.join("clip.sock").display().to_string()));
-        let launch = machine.launch.unwrap();
-        // Relative names are inside the machine's folder, absolute ones stay as they are.
-        assert_eq!(launch.disk, machines.join("win/win.img"));
-        assert_eq!(launch.firmware_code, machines.join("win/code.fd"));
-        assert_eq!(launch.firmware_vars, PathBuf::from("/abs/vars.fd"));
-        assert_eq!(launch.stick, Some(machines.join("win/stick.img")));
-        assert_eq!(launch.option_rom, Some(machines.join("win/pvgfb.rom")));
-        assert_eq!(launch.modes, ["1024x768@60"]);
-        assert_eq!(launch.control_socket, run.join("qmp.sock"));
-        assert_eq!(launch.cores, 4);
-    }
-
-    #[test]
-    fn modes_default_to_run_sh_s_list_and_written_screen_names_win() {
-        let store = scratch();
-        let machines = store.join("Machines");
-        add_machine(
-            &machines,
-            "win",
-            r#"{"name": "W", "kind": "windows", "cores": 1, "memory_mb": 1, "disk": "d",
-                "firmware_code": "c", "firmware_vars": "v", "frames": "mine.frames"}"#,
-        );
-        let machine = list(&machines).unwrap().machines.remove(0);
-        assert_eq!(machine.frames.as_deref(), Some("mine.frames"));
-        let modes = machine.launch.unwrap().modes;
-        assert_eq!(modes, ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
-    }
-
-    #[test]
-    fn a_linux_machine_starts_largest_first_and_then_at_its_window_s_last_mode() {
-        let store = scratch();
-        let machines = store.join("Machines");
-        add_machine(
-            &machines,
-            "deb",
-            r#"{"name": "D", "kind": "linux", "cores": 1, "memory_mb": 1, "disk": "d",
-                "firmware_code": "c", "firmware_vars": "v"}"#,
-        );
-        let modes = |machines: &Path| list(machines).unwrap().machines.remove(0).launch.unwrap().modes;
-        assert_eq!(modes(&machines), ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
-        let folder = machines.join("deb");
-        remember_screen_mode(&folder, "linux", "2560x1416@60").unwrap();
-        assert_eq!(
-            modes(&machines),
-            ["2560x1416@60", "1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]
-        );
-        // Behind a smaller one only what is no larger, once: the guest may take the largest.
-        remember_screen_mode(&folder, "linux", "1280x800@60").unwrap();
-        assert_eq!(modes(&machines), ["1280x800@60", "1024x768@60", "640x480@60"]);
-        remember_screen_mode(&folder, "linux", "1600x700@60").unwrap();
-        assert_eq!(modes(&machines), ["1600x700@60", "640x480@60"]);
-        // What is no mode is neither written nor read.
-        remember_screen_mode(&folder, "linux", "banana").unwrap();
-        assert_eq!(modes(&machines)[0], "1600x700@60");
-        fs::write(folder.join(SCREEN_MODE_FILE), "99999x1@60\n").unwrap();
-        assert_eq!(modes(&machines)[0], "1920x1080@60");
-    }
-
-    #[test]
-    fn only_a_linux_machine_whose_file_says_tso_true_asks_for_x86_ordering() {
-        let store = scratch();
-        let machines = store.join("Machines");
-        for (id, kind, tso) in [
-            ("on", "linux", r#", "tso": true"#),
-            ("off", "linux", r#", "tso": false"#),
-            ("none", "linux", ""),
-            ("win", "windows", r#", "tso": true"#),
-        ] {
-            add_machine(
-                &machines,
-                id,
-                &format!(
-                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
-                        "firmware_code": "c", "firmware_vars": "v"{tso}}}"#
-                ),
-            );
-        }
-        let tso = |id: &str| find(&machines, id).unwrap().launch.unwrap().tso;
-        assert!(tso("on"));
-        assert!(!tso("off"));
-        assert!(!tso("none"));
-        assert!(!tso("win"));
-    }
-
-    #[test]
-    fn only_a_linux_machine_whose_file_says_memory_give_back_true_gets_the_balloon() {
-        let store = scratch();
-        let machines = store.join("Machines");
-        for (id, kind, key) in [
-            ("on", "linux", r#", "memory_give_back": true"#),
-            ("off", "linux", r#", "memory_give_back": false"#),
-            ("none", "linux", ""),
-            ("win", "windows", r#", "memory_give_back": true"#),
-        ] {
-            add_machine(
-                &machines,
-                id,
-                &format!(
-                    r#"{{"name": "{id}", "kind": "{kind}", "cores": 1, "memory_mb": 1, "disk": "d",
-                        "firmware_code": "c", "firmware_vars": "v"{key}}}"#
-                ),
-            );
-        }
-        let both = |id: &str| {
-            let machine = find(&machines, id).unwrap();
-            (machine.memory_give_back, machine.launch.unwrap().memory_give_back)
-        };
-        assert_eq!(both("on"), (true, true));
-        assert_eq!(both("off"), (false, false));
-        assert_eq!(both("none"), (false, false));
-        assert_eq!(both("win"), (false, false));
-    }
-
-    #[test]
-    fn a_windows_machine_starts_largest_first_and_remembers_screen_mode_without_duplicate_size() {
-        let store = scratch();
-        let folder = store.join("win");
-        fs::create_dir_all(&folder).unwrap();
-        assert_eq!(default_modes(&folder), ["1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]);
-        remember_screen_mode(&folder, "windows", "1920x1080@240").unwrap();
-        assert!(folder.join(SCREEN_MODE_FILE).exists());
-        assert_eq!(default_modes(&folder), ["1920x1080@240", "1280x800@60", "1024x768@60", "640x480@60"]);
-        remember_screen_mode(&folder, "windows", "2560x1416@240").unwrap();
-        assert_eq!(
-            default_modes(&folder),
-            ["2560x1416@240", "1920x1080@60", "1280x800@60", "1024x768@60", "640x480@60"]
-        );
-    }
-
-    #[test]
-    fn a_machine_with_only_one_firmware_file_is_not_startable() {
-        let store = scratch();
-        add_machine(
-            &store,
-            "half",
-            r#"{"name": "H", "kind": "windows", "cores": 1, "memory_mb": 1, "disk": "d", "firmware_code": "c"}"#,
-        );
-        let machine = list(&store).unwrap().machines.remove(0);
-        assert!(!machine.startable && machine.launch.is_none() && machine.frames.is_none());
-    }
-
-    #[test]
-    fn find_takes_a_folder_name_and_nothing_that_climbs_out() {
-        let store = scratch();
-        add_machine(&store, "win", &settings("Win"));
-        assert_eq!(find(&store, "win").unwrap().name, "Win");
-        assert!(find(&store, "nobody").is_err());
-        assert!(find(&store, "../win").is_err());
-        assert!(find(&store, "").is_err());
-        assert!(find(&store, ".hidden").is_err());
-    }
-
-    #[test]
-    fn shared_folder_round_trips_and_creates_key_for_windows() {
-        let root = scratch();
-        let machines = root.join("Support/Machines");
-        let shared = root.join("Shared");
-        fs::create_dir_all(&shared).unwrap();
-        add_machine(&machines, "win", &settings("Win"));
-        set_shared_folder(&machines, "win", Some(&shared.display().to_string()), true).unwrap();
-        let updated = find(&machines, "win").unwrap();
-        assert_eq!(updated.shared_folder.as_deref(), Some(shared.to_string_lossy().as_ref()));
-        assert!(updated.shared_folder_read_only);
-        assert!(updated.share_address.as_deref().is_some_and(|a| a.starts_with("http://10.0.2.4/")));
-
-        set_shared_folder(&machines, "win", None, false).unwrap();
-        let cleared = find(&machines, "win").unwrap();
-        assert_eq!(cleared.shared_folder, None);
-        assert!(!cleared.shared_folder_read_only);
-        assert_eq!(cleared.share_address, None);
-    }
+/// Changes the drive for the next start. A live drive belongs to the agent.
+pub fn set_disc(machines: &Path, id: &str, path: Option<&str>) -> Result<(), String> {
+    let machine = find(machines, id)?;
+    crate::snapshots::refuse_unless_stopped(machines, &machine)?;
+    check_disc(path)?;
+    remember_disc(machines, id, path)
 }
+
+pub(crate) fn check_disc(path: Option<&str>) -> Result<(), String> {
+    if let Some(path) = path {
+        let file = Path::new(path);
+        if !file.is_absolute()
+            || !file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            || !file.is_file()
+        {
+            return Err(format!("Choose an existing ISO file: {path}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn remember_disc(machines: &Path, id: &str, path: Option<&str>) -> Result<(), String> {
+    update_settings_json(machines, id, |settings| {
+        if let Some(path) = path {
+            settings["disc"] = path.into();
+        } else if let Some(object) = settings.as_object_mut() {
+            object.remove("disc");
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests;

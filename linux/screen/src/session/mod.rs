@@ -123,6 +123,8 @@ pub struct ScreenSession {
     pub tiles_offered: bool,
     pub memory_offered: bool,
     pub sync_allowed: bool,
+    pub qemu_dmabuf_allowed: bool,
+    pub qemu_dmabuf_fallback_size: Option<(u32, u32)>,
     pub guest_card_pci: String,
     pub gpu_socket: Option<SocketFrames>,
     pub forwarded_frames: Option<ForwardedFrames>,
@@ -232,6 +234,8 @@ impl ScreenSession {
             tiles_offered: false,
             memory_offered: mem,
             sync_allowed: true,
+            qemu_dmabuf_allowed: !mem,
+            qemu_dmabuf_fallback_size: None,
             guest_card_pci,
             gpu_socket: None,
             forwarded_frames: None,
@@ -440,6 +444,14 @@ impl ScreenSession {
                 self.keys_down.remove(&evdev_code);
             }
             self.bench.record_input_to_send(t0.elapsed());
+        }
+    }
+
+    /// A held key pressed again, as a keyboard that repeats would. Nothing goes for a key that
+    /// was let go in the guest meanwhile.
+    pub fn repeat_key(&mut self, evdev_code: u32) {
+        if self.forwarded_input.is_some() || self.keys_down.contains(&evdev_code) {
+            self.send_key(evdev_code, true);
         }
     }
 

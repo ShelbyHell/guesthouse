@@ -3,12 +3,14 @@
 
 use std::time::Duration;
 
+use guesthouse_core::install::plan::{Guest, Step};
 use guesthouse_core::install::state::{Choice, InstallInfo, Phase as InstallPhase, StepStatus};
-use guesthouse_core::{auto_snapshot, network};
+use guesthouse_core::{auto_snapshot, network, rules};
+use guesthouse_ui::areas::dialogs::PowerAsk;
 use guesthouse_ui::model::{
-    InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, ResourceMonitorVm,
+    InstallProgressPhase, InstallProgressVm, InstallStepVm, OverviewBannerVm, PowerEntryVm, ResourceMonitorVm,
 };
-use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm};
+use guesthouse_ui::{CredentialsVm, GuestKind, MachineIcon, MachineStatus, MachineVm, TabId};
 
 use crate::app::{App, MachineEntry};
 
@@ -16,24 +18,39 @@ use crate::app::{App, MachineEntry};
 pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let m = &entry.machine;
     let is_windows = m.kind == "windows";
+    let live = app.agent_states.get(&m.id);
+    // How a failed machine ended, said on its status, card and Activity Log alike.
+    let failed = live.filter(|_| entry.state == "failed").and_then(crate::app::crash::failure);
     let status = match entry.state.as_str() {
         "starting" => MachineStatus::Starting,
         "running" => MachineStatus::Running,
+        "paused" => MachineStatus::Paused,
         "stopping" | "stopping_stalled" => MachineStatus::Stopping,
         "installing" => MachineStatus::Installing { percent: None, label: "Installing".into() },
-        _ => MachineStatus::Off,
+        _ => match &failed {
+            Some(note) => MachineStatus::NeedsSetup { label: note.status() },
+            None => MachineStatus::Off,
+        },
     };
 
     let busy = entry.is_busy();
-    let can_start = status == MachineStatus::Off && !entry.is_installing();
-    let can_stop =
-        matches!(status, MachineStatus::Running | MachineStatus::Starting | MachineStatus::Stopping);
+    // The core's rules (`rules.rs`): Start for an entry the agent can start (it names its
+    // firmware), with the agent there, while off or failed; Show Screen for one with a screen
+    // while a process may be up, shutting down included, or always for one run by hand.
+    let state = rules::PageState::from_agent(&entry.state);
+    let can_start =
+        rules::can_start(m.startable, false, app.agent_connected, state) && !entry.is_installing();
+    let can_stop = matches!(
+        status,
+        MachineStatus::Running | MachineStatus::Paused | MachineStatus::Starting | MachineStatus::Stopping
+    );
     let stop_label = if entry.state == "stopping_stalled" || entry.state == "stopping" {
         "Force Off".into()
     } else {
         "Shut Down".into()
     };
-    let can_screen = matches!(status, MachineStatus::Running | MachineStatus::Starting);
+    let can_screen = rules::can_open_screen(m.frames.is_some(), m.startable, state);
+    let power_menu = power_menu(state, entry.is_installing());
 
     let thumb = app.thumbnails.get(&m.id).map(|(_, image)| image.clone());
 
@@ -48,16 +65,51 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
             is_error: true,
         });
     }
-    if entry.state == "failed"
-        && let Some(reason) = &entry.reason
-    {
+    if let Some(note) = &failed {
         banners.push(OverviewBannerVm {
             id: "start_failed".into(),
-            title: "Machine failed to start".into(),
-            detail: reason.clone(),
+            title: note.heading(),
+            detail: note.detail.clone(),
             action_label: "Go Back".into(),
             action_id: "dismiss_failed".into(),
             is_error: true,
+        });
+    }
+    if let Some(note) = live.and_then(crate::app::crash::graphics_banner) {
+        banners.push(OverviewBannerVm {
+            id: "graphics_restarted".into(),
+            title: note.heading(),
+            detail: note.detail,
+            action_label: "Show Log".into(),
+            action_id: "show_graphics_log".into(),
+            is_error: false,
+        });
+    }
+    if entry.serial_console_dir().is_some() {
+        let detail = if entry.linux_iso().is_some() {
+            "If the installer has no picture, try the serial console. \
+             After installation, shut down and eject the ISO in Storage."
+        } else {
+            "Use Terminal to access the guest if it has a serial login prompt."
+        };
+        banners.push(OverviewBannerVm {
+            id: "linux_serial".into(),
+            title: "Linux serial console".into(),
+            detail: detail.into(),
+            action_label: "Open Serial Console".into(),
+            action_id: "open_serial".into(),
+            is_error: false,
+        });
+    } else if entry.linux_iso().is_some() {
+        banners.push(OverviewBannerVm {
+            id: "linux_iso".into(),
+            title: "Linux installer ISO attached".into(),
+            detail: "After installation, shut down and eject the ISO in Storage. \
+                     Start the machine again to boot from disk."
+                .into(),
+            action_label: "Open Storage".into(),
+            action_id: "open_storage".into(),
+            is_error: false,
         });
     }
     if !busy && auto_snapshot::latest(&app.machines_dir(), &m.id).ok().flatten().is_some() {
@@ -74,6 +126,9 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     }
 
     let mut activity = Vec::new();
+    if let Some(note) = &failed {
+        activity.push(format!("{}: {}", note.heading(), note.detail));
+    }
     if entry.state == "stopping_stalled" {
         activity.push("Shutdown is taking longer than expected — use Force Off if needed.".into());
     } else if entry.state == "starting"
@@ -122,8 +177,24 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
     let install_view = entry
         .install
         .as_ref()
-        .filter(|i| i.state != InstallPhase::Cancelled && !app.seen_installs.contains(&m.id))
+        .filter(|i| {
+            i.state != InstallPhase::Cancelled
+                && (i.state != InstallPhase::Done || !app.seen_installs.contains(&m.id))
+        })
         .map(|i| build_install_vm(app, m.name.as_str(), i));
+
+    // What the machine wrote, read only for the machine whose Overview is shown (#997).
+    let mut activity_buttons = Vec::new();
+    let shown = app.tab == TabId::Overview
+        && install_view.is_none()
+        && app.current().is_some_and(|current| current.machine.id == m.id);
+    if shown {
+        let run_dir = guesthouse_core::store::run_folder(&app.machines_dir(), &m.id);
+        activity.extend(app.activity.lines(&app.support_dir, &run_dir, &m.id));
+        if run_dir.is_dir() {
+            activity_buttons.push(("Show in Finder".into(), "show_run_folder".into()));
+        }
+    }
 
     MachineVm {
         id: m.id.clone(),
@@ -142,7 +213,8 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         ssh_lines,
         credentials,
         no_account: account.is_empty(),
-        graphics_summary: m.guest_graphics.clone().unwrap_or_else(|| "Guarded Metal / PVG".into()),
+        graphics_summary: "Kosmodrom".into(),
+        graphics_detail: app.gpu_info.as_ref().map(|gpu| gpu.name.clone()).unwrap_or_default(),
         compute_summary: format!("{} cores · {} GB RAM", m.cores, mem_gb),
         compute_detail: format!("{} MB allocated", m.memory_mb),
         network_summary: net_mode.into(),
@@ -152,11 +224,34 @@ pub fn machine_vm(app: &App, entry: &MachineEntry) -> MachineVm {
         preview_image: thumb,
         can_delete: !busy,
         activity_lines: activity,
+        activity_buttons,
         overview_banners: banners,
         resource_monitor: build_resource_monitor(app, telem_rss),
         install_view,
+        power_menu,
         ..MachineVm::default()
     }
+}
+
+fn power_menu(state: rules::PageState, installing: bool) -> Vec<PowerEntryVm> {
+    if !rules::is_alive(state) {
+        return Vec::new();
+    }
+    let paused = rules::next_step(state) == Some(rules::Step::Continue);
+    let running = rules::next_step(state) == Some(rules::Step::OpenScreen);
+    let mut entries = Vec::new();
+    let mut add =
+        |label: &str, ask, enabled| entries.push(PowerEntryVm { label: label.into(), ask, enabled });
+    if paused {
+        add("Continue", PowerAsk::Continue, true);
+    } else if state.can_pause(installing) {
+        add("Pause", PowerAsk::Pause, true);
+    }
+    add("Shut Down", PowerAsk::ShutDown, running || paused);
+    add("Restart", PowerAsk::Restart, running || paused);
+    add("Force Restart", PowerAsk::ForceRestart, running);
+    add("Force Off", PowerAsk::ForceOff, true);
+    entries
 }
 
 fn build_resource_monitor(app: &App, vm_rss_bytes: Option<u64>) -> Option<ResourceMonitorVm> {
@@ -201,6 +296,11 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
             let mut code = None;
             if let Some(f) = &info.failure {
                 code = f.code.clone();
+                if info.windows_express
+                    && matches!(f.step, Step::InstallSystem | Step::InstallDriver | Step::FirstStart)
+                {
+                    choices.push(("open_screen".into(), "Open Screen".into()));
+                }
                 if f.choices.contains(&Choice::TryAgain) {
                     choices.push(("try_again".into(), "Try Again".into()));
                 }
@@ -216,7 +316,8 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Done | InstallPhase::Cancelled => InstallProgressPhase::Done {
             account: info.account.clone(),
             password,
-            test_mode_note: app.custom_support_dir,
+            test_mode_note: info.guest == Guest::Windows
+                && info.status_of(Step::InstallDriver) == StepStatus::Done,
         },
     };
 
@@ -226,9 +327,15 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         .steps
         .iter()
         .filter_map(|s| {
-            let label = s.step.label(info.guest)?;
+            let label = match (info.windows_express, s.step) {
+                (true, Step::Fetch) => "Check Windows ISO and download verified drivers".into(),
+                (true, Step::InstallSystem) => "Install Windows 11 Pro and complete sign-in".into(),
+                (true, Step::InstallDriver) => "Install Kosmodrom and Guesthouse Tools".into(),
+                (true, Step::FirstStart) => "Verify display, network and Tools after restart".into(),
+                _ => s.step.label(info.guest)?,
+            };
             step_count += 1;
-            percent_sum += if s.status == StepStatus::Done {
+            percent_sum += if matches!(s.status, StepStatus::Done | StepStatus::Skipped) {
                 1.0
             } else if s.status == StepStatus::Running {
                 s.progress.fraction.clamp(0.0, 1.0)
@@ -247,6 +354,7 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
                 StepStatus::Skipped => "Skipped".into(),
                 StepStatus::Failed => "Failed".into(),
                 StepStatus::Pending => "Waiting".into(),
+                StepStatus::Running if info.windows_express => "In progress".into(),
                 StepStatus::Running => format!("{}%", (s.progress.fraction * 100.0).round() as u64),
             };
             Some(InstallStepVm { label, detail, state })
@@ -263,6 +371,20 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
         InstallPhase::Failed => {
             info.failure.as_ref().map(|f| f.reason.clone()).unwrap_or_else(|| "Install failed.".into())
         }
+        InstallPhase::Done if info.windows_express && info.status_of(Step::InstallDriver) == StepStatus::Skipped =>
+            "Windows is installed without verified drivers. Use Display to install Kosmodrom.".into(),
+        InstallPhase::Done if info.windows_express =>
+            "Kosmodrom, networking and Guesthouse Tools verified. Manage driver updates in Display.".into(),
+        InstallPhase::Running if info.windows_express => match info.current {
+            Some(Step::InstallSystem) => match info.quiet_minutes {
+                Some(minutes) => format!("No disk writes for {minutes} min. Open the screen to check for Windows prompts."),
+                None => "Choose Watch It Install to review the licence, enter your key and set up your own account.".into(),
+            },
+            Some(Step::InstallDriver) => "Keep Windows running. It will restart automatically.".into(),
+            Some(Step::FirstStart) => "Sign in again on the Windows screen to finish checking the display and Tools.".into(),
+            Some(Step::MakeDisk) => "Preparing the disk and firmware…".into(),
+            _ => "Checking the installer and preparing drivers…".into(),
+        },
         InstallPhase::Done => "Installation finished and the machine is ready.".into(),
         _ => info
             .quiet_minutes
@@ -272,11 +394,20 @@ fn build_install_vm(app: &App, machine_name: &str, info: &InstallInfo) -> Instal
 
     InstallProgressVm {
         phase,
-        title: format!("Installing {machine_name}"),
+        title: if info.state == InstallPhase::Done {
+            machine_name.to_owned()
+        } else {
+            format!("Installing {machine_name}")
+        },
         subtitle,
         percent: pct,
         steps,
-        can_cancel: info.state == InstallPhase::Running,
-        can_watch_screen: info.state == InstallPhase::Running,
+        can_cancel: info.can_cancel(),
+        can_watch_screen: info.state == InstallPhase::Running
+            && (!info.windows_express
+                || matches!(
+                    info.current,
+                    Some(Step::InstallSystem | Step::InstallDriver | Step::FirstStart)
+                )),
     }
 }

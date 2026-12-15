@@ -3,6 +3,7 @@
 
 use crate::cli::Problem;
 use crate::cli::args::{DiskAction, ForwardAction, NewOptions};
+use crate::launch::DiskFlush;
 use crate::network::{self, NetworkMode, NetworkSettings, PortForward};
 use crate::snapshots::refuse_unless_stopped;
 use crate::store::{self, MACHINE_FILE, Machine};
@@ -50,7 +51,7 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Kind:            {}", machine.kind)?;
     writeln!(out, "Cores:           {}", machine.cores)?;
     writeln!(out, "RAM:             {} MiB", machine.memory_mb)?;
-    writeln!(out, "Graphics:        {}", machine.graphics)?;
+    writeln!(out, "Disk flush:      {}", machine.disk_flush.name())?;
     writeln!(out, "Network mode:    {}", machine.network.mode.name())?;
     if let Some(mac) = &machine.network.mac {
         writeln!(out, "MAC:             {mac}")?;
@@ -70,6 +71,12 @@ pub fn show(machine: &Machine, out: &mut dyn Write) -> Result<(), Problem> {
     writeln!(out, "Secure Boot:     {}", on_off(machine.secure_boot))?;
     writeln!(out, "Shared folder:   {}", machine.shared_folder.as_deref().unwrap_or("none"))?;
     writeln!(out, "Share read-only: {}", on_off(machine.shared_folder_read_only))?;
+    if machine.kind == crate::launch::LINUX {
+        writeln!(out, "Share VirtIO-FS: {}", on_off(machine.shared_folder_virtiofs))?;
+        if machine.shared_folder_virtiofs {
+            writeln!(out, "Share project files: {}", on_off(machine.shared_folder_project_files))?;
+        }
+    }
     if let Some(rdp) = machine.remote_desktop {
         writeln!(out, "Remote Desktop:  {}", on_off(rdp))?;
     }
@@ -98,6 +105,19 @@ pub fn set(
     let (host_cores, host_mem_mb) = host_cpu_and_memory_mb();
     let id = &machine.id;
     match key {
+        "disk-flush" => {
+            let mode = serde_json::from_value::<DiskFlush>(value.into())
+                .map_err(|_| Problem::Usage("disk-flush expects full, fsync, or none.".into()))?;
+            refuse_unless_stopped(machines, machine).map_err(fail)?;
+            store::update_settings_json(machines, id, |settings| {
+                settings["disk_flush"] = mode.name().into();
+                Ok(())
+            })
+            .map_err(fail)?;
+            if mode == DiskFlush::None {
+                writeln!(out, "Warning: guest flushes are ignored. A crash can corrupt the disk.")?;
+            }
+        }
         "cores" => {
             refuse_unless_stopped(machines, machine).map_err(fail)?;
             let cores: u32 =
@@ -143,9 +163,15 @@ pub fn set(
             let folder = if value == "none" { None } else { Some(value) };
             store::set_shared_folder(machines, id, folder, machine.shared_folder_read_only).map_err(fail)?;
         }
+        "share-virtiofs" => {
+            store::set_share_virtiofs(machines, id, parse_bool(value, key)?).map_err(fail)?;
+        }
+        "share-project-files" => {
+            store::set_share_project_files(machines, machine, parse_bool(value, key)?).map_err(fail)?;
+        }
         "share-read-only" => {
             let ro = parse_bool(value, key)?;
-            store::set_shared_folder(machines, id, machine.shared_folder.as_deref(), ro).map_err(fail)?;
+            store::set_share_read_only(machines, machine, ro).map_err(fail)?;
         }
         "tpm" => {
             security::set_security(machines, id, parse_bool(value, key)?, machine.secure_boot)
@@ -203,7 +229,7 @@ pub fn forward(
     Ok(())
 }
 
-/// Manages main disk growth and extra NVMe disks (`guesthouse-vm disk MACHINE ...`).
+/// Manages main disk growth and extra disks (`guesthouse-vm disk MACHINE ...`).
 pub fn disk(
     machines: &Path,
     machine: &Machine,
@@ -220,9 +246,13 @@ pub fn disk(
                 for (idx, extra) in machine.extra_disks.iter().enumerate() {
                     let ro = if extra.read_only { " (read-only)" } else { "" };
                     let lbl = extra.label.as_deref().map(|l| format!(" [{l}]")).unwrap_or_default();
-                    writeln!(out, "  {}. {}{ro}{lbl}", idx + 1, extra.path)?;
+                    writeln!(out, "  {}. {}{ro}{lbl} ({})", idx + 1, extra.path, extra.controller.name())?;
                 }
             }
+        }
+        DiskAction::Controller { index, controller } => {
+            extra_disks::set_controller(machines, machine, *index, *controller).map_err(fail)?;
+            writeln!(out, "Extra disk #{} will use {} on next start.", index + 1, controller.name())?;
         }
         DiskAction::Add { size_gb, folder, label } => {
             let created = extra_disks::create_disk(
@@ -289,7 +319,6 @@ pub fn new_machine(
         disk,
         firmware_code: code,
         firmware_vars: vars,
-        option_rom: opts.rom.as_deref().map(PathBuf::from),
         disk_folder: opts.disk_folder.as_deref().map(PathBuf::from),
         host_memory_mb,
         host_cores,

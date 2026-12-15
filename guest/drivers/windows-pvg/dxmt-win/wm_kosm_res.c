@@ -662,7 +662,9 @@ obj_handle_t wm_kosm_new_buffer(struct WMTBufferInfo *info, bool visibility_next
 	bool own_reg = false;
 	uint64_t need = info->length ? info->length : 16;
 
-	if (need <= (4u << 20) &&
+	// A render pass binds the whole visibility region. Keep its result
+	// window at offset zero and other allocations outside that window.
+	if (!visibility_next && need <= (4u << 20) &&
 	    wm_kosm_shared_alloc(need, 256, gpu64k, &slab, &reg, &off, &alloc_sz, &gpu, &va)) {
 		if (gpu64k)
 			memset(va, 0, (size_t)need);
@@ -733,12 +735,12 @@ obj_handle_t wm_kosm_new_texture(struct WMTTextureInfo *info)
 
 	if (!tid)
 		return 0;
-	if (wm_surface_kosm_wanted(info)) {
+	if (wm_surface_wanted(info)) {
 		ULONG sh = 0;
 		ULONG64 token = 0;
 		uint32_t reg = 0, ser = 0, sw = 0, shh = 0, spitch = 0;
 
-		if (!wm_surface_pvg_acquire(info, &sh, &token) ||
+		if (!wm_surface_acquire(info, &sh, &token) ||
 		    !wm_kosm_region_import_surface(token, wm_base_format(info->pixel_format),
 						   &reg, &ser, &sw, &shh, &spitch)) {
 			if (sh)

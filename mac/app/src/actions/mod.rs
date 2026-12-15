@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Top-level `UiAction` dispatcher routing GPUI intents to `App` and area modules.
 
+pub mod apps;
 pub mod devices;
 pub mod dialogs;
 pub mod display;
 pub mod library;
 pub mod network;
 pub mod new_machine;
+pub mod start;
 pub mod storage;
+pub mod work;
 
 use guesthouse_core::protocol::Op;
 use guesthouse_ui::areas::devices::DevicesAction;
@@ -18,12 +21,15 @@ use crate::shell::prefs::{AppSurface, AppThemeMode};
 
 #[derive(Default)]
 pub struct AreaState {
+    pub apps: apps::State,
     pub display: display::DisplayState,
     pub storage: storage::StorageState,
     pub network: network::NetworkState,
     pub devices: devices::DevicesState,
     pub new_machine: new_machine::NewMachineState,
     pub dialogs: dialogs::DialogsState,
+    pub work: work::WorkState,
+    pub start: start::StartState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +45,7 @@ pub fn act(app: &mut App, action: UiAction) {
     match action {
         UiAction::MinimizeWindow | UiAction::MaximizeOrRestoreWindow => {}
         UiAction::CloseWindow => {
-            if app.should_allow_close() {
+            if !work::hold_close(app) && app.should_allow_close() {
                 app.closing.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -49,6 +55,9 @@ pub fn act(app: &mut App, action: UiAction) {
             if app.entry(&id).is_some() {
                 app.selected = Some(id.clone());
                 crate::view_model::keep_to_offered_tabs(app);
+                if app.tab == TabId::Apps {
+                    apps::look(app);
+                }
                 storage::refresh_snapshots(app, &id);
                 network::refresh_interfaces(app);
             }
@@ -58,6 +67,7 @@ pub fn act(app: &mut App, action: UiAction) {
             app.tab = tab;
             if let Some(id) = app.current_id() {
                 match tab {
+                    TabId::Apps => apps::look(app),
                     TabId::Storage => storage::refresh_snapshots(app, &id),
                     TabId::Network | TabId::Sharing => network::refresh_interfaces(app),
                     _ => {}
@@ -151,9 +161,12 @@ pub fn act(app: &mut App, action: UiAction) {
             app.palette_open = false;
             app.settings_open = false;
             app.dialog = None;
+            if app.areas.start.asked.is_some() {
+                start::answered(app, false);
+            }
             app.more_menu_open = false;
             app.areas.dialogs.open = None;
-            app.areas.new_machine.open = false;
+            app.areas.new_machine.open &= app.areas.new_machine.creating;
         }
         UiAction::SetTheme(flavor) => {
             use guesthouse_ui::ThemeFlavor;
@@ -209,6 +222,7 @@ pub fn act(app: &mut App, action: UiAction) {
             TextFieldId::Display(df) => display::set_field(app, df, value),
             TextFieldId::Storage(sf) => storage::set_field(app, sf, value),
             TextFieldId::Network(nf) => network::set_field(app, nf, value),
+            TextFieldId::Devices(df) => devices::set_field(app, df, value),
             TextFieldId::NewMachine(nf) => new_machine::set_field(app, nf, value),
             TextFieldId::CustomBgColor => {
                 app.prefs.custom_colors.bg = value;
@@ -246,6 +260,8 @@ pub fn act(app: &mut App, action: UiAction) {
                 app.set_toast(why, true);
             }
         }
+        UiAction::ConfirmDialog => start::answered(app, true),
+        UiAction::CancelDialog => start::answered(app, false),
         UiAction::DismissToast => app.toast = None,
         UiAction::DismissNews => app.updates.news_banner = None,
         _ => {}
@@ -275,6 +291,8 @@ fn run_palette_command(app: &mut App, id: &str) {
         if app.entry(m_id).is_some() {
             app.selected = Some(m_id.to_string());
         }
+    } else if let Some(m_id) = id.strip_prefix("continue:") {
+        app.continue_machine(m_id.into());
     } else if let Some(m_id) = id.strip_prefix("screen:") {
         app.open_screen(m_id);
     } else if let Some(m_id) = id.strip_prefix("toggle:") {

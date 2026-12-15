@@ -2,10 +2,11 @@
 //! Hardware (CPU/RAM/Sound/USB) & Advanced (Guest Tools/Security/Startup/Machine) view models.
 
 use guesthouse_ui::areas::devices::{
-    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesRow, DevicesStepper, DevicesSwitch, NoteVm,
-    QuestionVm, StepperVm, SwitchVm,
+    ButtonVm, CardVm, DevicesAction, DevicesArea, DevicesField, DevicesRow, DevicesStepper, DevicesSwitch,
+    FieldVm, NoteVm, QuestionVm, StepperVm, SwitchVm,
 };
 
+use crate::actions::work;
 use crate::app::{App, MachineEntry};
 
 pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
@@ -13,13 +14,17 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     let off = !entry.is_busy();
     let running = entry.is_running();
     let st = &app.areas.devices;
+    let working = work::of(app, &m.id);
+    if app.tab == guesthouse_ui::TabId::Apps {
+        area.apps = crate::actions::apps::page(app, entry);
+    }
     area.explained = st.explained.clone();
 
     let (host_cores, host_mem_mb) = host_limits(app);
     let ram_gb = (m.memory_mb / 1024).max(1);
     let max_ram_gb = (host_mem_mb / 1024).saturating_sub(2).max(2);
 
-    area.processor = Some(CardVm {
+    let mut processor = CardVm {
         title: "Processor & Memory".into(),
         note: if off { String::new() } else { "Shut the VM down to change cores or memory.".into() },
         rows: vec![
@@ -42,7 +47,11 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 can_more: off && ram_gb < max_ram_gb,
             }),
         ],
-    });
+    };
+    if m.kind == guesthouse_core::launch::LINUX {
+        processor.rows.extend(linux_start_switches(entry));
+    }
+    area.processor = Some(processor);
 
     area.sound = Some(CardVm {
         title: "Sound".into(),
@@ -83,14 +92,18 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
                 } else {
                     DevicesAction::AttachUsb(dev.id.clone())
                 },
-                enabled: running,
+                enabled: running && working.is_none(),
                 destructive: false,
             }],
         }));
     }
     area.usb = Some(CardVm {
         title: "USB Devices".into(),
-        note: if running {
+        note: if let Some(kind) = working
+            .filter(|k| matches!(k, work::Kind::LookAtUsb | work::Kind::AttachUsb | work::Kind::DetachUsb))
+        {
+            kind.doing().into()
+        } else if running {
             "Attach or detach USB devices live.".into()
         } else {
             "Start the machine to hot-plug USB devices.".into()
@@ -177,6 +190,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
     }
 
     let mut machine_rows = vec![
+        name_row(st, entry),
         DevicesRow::Note(NoteVm {
             id: "tech-details".into(),
             title: "Machine Folder".into(),
@@ -199,7 +213,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Start Over…".into(),
                 action: DevicesAction::StartOver,
-                enabled: off && entry.install.is_some(),
+                enabled: off && working.is_none() && entry.install.is_some(),
                 destructive: true,
             }],
         }),
@@ -212,7 +226,7 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
             buttons: vec![ButtonVm {
                 label: "Delete to Trash…".into(),
                 action: DevicesAction::Remove,
-                enabled: off,
+                enabled: off && working.is_none(),
                 destructive: true,
             }],
         }),
@@ -227,6 +241,66 @@ pub fn fill(app: &App, entry: &MachineEntry, area: &mut DevicesArea) {
         }));
     }
     area.machine = Some(CardVm { title: "Machine".into(), note: String::new(), rows: machine_rows });
+}
+
+/// A Linux machine's two switches that QEMU is started with (`machine.json`'s `tso` and
+/// `memory_give_back`). The file can be written while the machine runs, as the agent reads it only
+/// when it starts one, so the rows say the change waits for the next start; not while the agent
+/// installs, as its steps write the same file.
+fn linux_start_switches(entry: &MachineEntry) -> [DevicesRow; 2] {
+    let m = &entry.machine;
+    let can_edit = !entry.is_installing();
+    let when = |text: &str| {
+        if entry.is_busy() { format!("{text}. Takes effect at the next start.") } else { text.to_string() }
+    };
+    [
+        switch_row(
+            DevicesSwitch::Tso,
+            "x86 Memory Ordering (TSO)",
+            &when("x86 programs under FEX run faster"),
+            "The Mac runs this machine's processors in x86's order of memory accesses (total store \
+             order) and tells the guest so when it starts. Guesthouse's Linux driver package then turns \
+             off the ordering FEX adds to every x86 program, which costs it time. Arm programs run as \
+             before. A QEMU without the option starts the machine without it.",
+            m.tso,
+            can_edit,
+        ),
+        switch_row(
+            DevicesSwitch::MemoryGiveBack,
+            "Give Free Memory Back",
+            &when("Memory the guest does not use goes back to the Mac"),
+            "The machine gets a memory balloon with free page reporting: Linux reports the memory it \
+             has free and the Mac takes it back, so the machine holds less of the Mac's memory than its \
+             size. When the guest needs memory again it takes it back first, up to its size.",
+            m.memory_give_back,
+            can_edit,
+        ),
+    ]
+}
+
+/// The Name row: the name typed for this machine, else its own, and Rename while they differ.
+fn name_row(st: &crate::actions::devices::DevicesState, entry: &MachineEntry) -> DevicesRow {
+    let m = &entry.machine;
+    let typed = st.rename.as_ref().filter(|(of, _)| *of == m.id).map(|(_, typed)| typed.clone());
+    let changed = typed.as_ref().is_some_and(|typed| typed.trim() != m.name);
+    DevicesRow::Field(FieldVm {
+        field: DevicesField::Name,
+        title: "Name".into(),
+        subtitle: "As the library, the menu bar and the screen's window show it".into(),
+        info: "Only the name changes. The machine keeps its folder and its ID, so its disk, snapshots \
+               and settings stay as they are. A window already open shows the new name when it opens \
+               again."
+            .into(),
+        value: typed.unwrap_or_else(|| m.name.clone()),
+        placeholder: m.name.clone(),
+        button: ButtonVm {
+            label: "Rename".into(),
+            action: DevicesAction::Rename,
+            enabled: changed && !entry.is_installing(),
+            destructive: false,
+        },
+        error: st.rename_error.as_ref().filter(|(of, _)| *of == m.id).map(|(_, error)| error.clone()),
+    })
 }
 
 fn switch_row(

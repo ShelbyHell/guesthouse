@@ -6,24 +6,18 @@
 # itself): where our Mesa comes from, how the package's inputs are laid out,
 # and the manifest the Mac app reads.
 
-# Our Mesa: KosmicKrisp with the pvg bridge, and Zink. The package is built
-# from this commit unless PVG_MESA_TREE names a tree of one's own. It is the
-# pvg-cs2 branch with one commit of pvg-air's on it (d0dda127ec7), which lets
-# Zink offer GL 3 and later and GLES 3 on KosmicKrisp, that has no transform
-# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0; and one more,
-# with which an RGBA8 image goes out as a dma-buf on the device's bridge too,
-# as Chromium's buffers on Wayland need, and so does an image for an opaque
-# fd (an image that leaves the bridge is no storage image); and the compiler
-# writes constant boolean vectors so that Metal can read them; and pvg-air's
-# compiler commits the line lacked (output stores, stencil output, packing,
-# sample positions, four-wide colour outputs).
+# Our Mesa: Zink, with EGL, GBM and GL (vm-mesa.sh), which draws through
+# Kosmodrom's Vulkan driver. The package is built from this commit unless
+# PVG_MESA_TREE names a tree of one's own. It has a commit that lets Zink
+# offer GL 3 and later and GLES 3 on KosmicKrisp, which has no transform
+# feedback: GL 4.6 and GLES 3.1 instead of GL 2.1 and GLES 2.0.
 PVG_MESA_REPO=https://github.com/ruxnlabs/mesa.git
 PVG_MESA_PIN=6d06a2e3fbc9a62588e6e314c5a990f1aecee2d5
 
 # Kosmodrom's Vulkan driver (kosm-mesa): KosmicKrisp with the bridge kosm, in
-# /opt/kosm-mesa, from the commit of ruxnlabs/mesa the Mac app's
-# libkosm_host.dylib is built from, so that the guest's half and the Mac's
-# half are one commit's. mac/build-kosm-host.sh pins it. Usage: pvg_kosm_pin ROOT
+# /opt/kosm-mesa, from the same patched tree as the Mac app's
+# libkosm_host.dylib. mac/build-kosm-host.sh pins the base and both trees.
+# Usage: pvg_kosm_pin ROOT
 pvg_kosm_pin() {
 	sed -n 's/^MESA_COMMIT=\([0-9a-f]\{40\}\)$/\1/p' "$1/mac/build-kosm-host.sh"
 }
@@ -46,11 +40,11 @@ pvg_rpm_release=${PVG_RPM_RELEASE:-}
 pvg_package_files() {
 	if [ -n "$pvg_rpm_release" ]; then
 		r=$1-$pvg_rpm_release
-		echo install.sh "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "kosm-mesa-$r.aarch64.rpm" \
+		echo install.sh guesthouse-guest-agent.py "pvg-dkms-$r.noarch.rpm" "pvg-mesa-$r.aarch64.rpm" "kosm-mesa-$r.aarch64.rpm" \
 			"guesthouse-desktop-$r.noarch.rpm" "guesthouse-gnome-$r.noarch.rpm" "guesthouse-plasma-$r.noarch.rpm"
 		return
 	fi
-	echo install.sh "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "kosm-mesa_$1_arm64.deb" \
+	echo install.sh guesthouse-guest-agent.py "pvg-dkms_$1_all.deb" "pvg-mesa_$1_arm64.deb" "kosm-mesa_$1_arm64.deb" \
 		"guesthouse-desktop_$1_all.deb" "guesthouse-gnome_$1_all.deb" "guesthouse-plasma_$1_all.deb"
 }
 
@@ -60,6 +54,12 @@ pvg_published_name() {
 }
 
 pvg_manifest_name=guesthouse-linux-driver-latest.json
+
+# The Mac's guest helper, which install.sh puts in place of an older one.
+# Usage: pvg_copy_helper ROOT OUT
+pvg_copy_helper() {
+	cp "$1/mac/host/src/guest_channel/guesthouse-guest-agent.py" "$2/"
+}
 
 pvg_sha256() {
 	if command -v sha256sum > /dev/null; then

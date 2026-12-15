@@ -1,11 +1,12 @@
-//! New Machine's second step: what the disc or system makes, its disc or image, the machine's sizes and
-//! where its disk goes, its card, the account, remote access, lean Windows and the recipe.
+//! New Machine's second step: what the disc or system makes, the system and desktop to install, its
+//! disc or image, the machine's sizes and where its disk goes, its card, the account, remote access,
+//! lean Windows and the recipe.
 
 use super::{bar, button, buttons, dim, group, heading, on_monitor_button, sheet};
 use crate::areas::PageCx;
 use crate::areas::display_view::rows::{Explain, RowText, row};
 use crate::areas::new_machine::{
-    AccountVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
+    AccountVm, ChoiceVm, DetailsVm, NewMachineAction, NewMachineDialogVm, NewMachineField, NumberVm,
 };
 use crate::components::{BtnKind, setting_row, stepper, toggle_switch};
 use crate::text_input::TextFieldId;
@@ -16,6 +17,18 @@ const FIELD_WIDTH: f32 = 260.0;
 
 pub(super) fn page(dialog: &NewMachineDialogVm, details: &DetailsVm, cx: &PageCx) -> Div {
     let mut body = div().w_full().flex().flex_col().gap(px(18.0));
+    let choices: Vec<Div> = [
+        ("System", "nm-system", &details.system, NewMachineAction::ChooseSystem as fn(usize) -> _),
+        ("Desktop", "nm-desktop", &details.desktop, NewMachineAction::ChooseDesktop),
+    ]
+    .into_iter()
+    .filter_map(|(title, id, choice, action)| {
+        choice.as_ref().map(|choice| choice_row(title, id, choice, !dialog.creating, action, cx))
+    })
+    .collect();
+    if !choices.is_empty() {
+        body = body.child(group(None, "", choices, cx));
+    }
     if let Some(rows) = source_rows(details, cx) {
         body = body.child(group(None, "", rows, cx));
     }
@@ -223,15 +236,17 @@ fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
         NewMachineAction::ChoosePlace,
     ));
     rows.push(setting_row("Disk Location", &details.place, buttons(place), cx.p));
-    let open = on_monitor_button(
-        cx,
-        "nm-all-settings",
-        "Open",
-        BtnKind::Secondary,
-        can_create,
-        NewMachineAction::AllSettings,
-    );
-    rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
+    if details.show_all_settings {
+        let open = on_monitor_button(
+            cx,
+            "nm-all-settings",
+            "Open",
+            BtnKind::Secondary,
+            can_create,
+            NewMachineAction::AllSettings,
+        );
+        rows.push(setting_row("All Settings", ALL_SETTINGS, buttons(vec![open]), cx.p));
+    }
     if let Some((labels, chosen, note)) = &details.cards {
         let chips =
             cx.choices("nm-card", labels, *chosen, ready, |n| super::act(NewMachineAction::ChooseCard(n)));
@@ -268,6 +283,29 @@ fn hardware(details: &DetailsVm, can_create: bool, cx: &PageCx) -> Div {
         rows.push(setting_row(&driver.title, subtitle.trim(), right.into_any_element(), cx.p));
     }
     group(None, "", rows, cx)
+}
+
+/// A titled row of chips with a line about the chosen one under them.
+fn choice_row(
+    title: &str,
+    id: &str,
+    choice: &ChoiceVm,
+    enabled: bool,
+    action: fn(usize) -> NewMachineAction,
+    cx: &PageCx,
+) -> Div {
+    let chips = cx.choices(id, &choice.labels, choice.chosen, enabled, move |n| super::act(action(n)));
+    div()
+        .w_full()
+        .py(px(8.0))
+        .border_t_1()
+        .border_color(cx.p.border)
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(div().text_size(px(13.0)).text_color(cx.p.text).child(title.to_string()))
+        .child(chips)
+        .children((!choice.subtitle.is_empty()).then(|| dim(&choice.subtitle, cx)))
 }
 
 fn number_row(

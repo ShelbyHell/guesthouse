@@ -36,12 +36,14 @@ typedef struct {
     void (*on_window_key_changed)(void *ctx, bool is_key);
     void (*on_size_settled)(void *ctx, double width, double height, int refresh_hz, double scale);
     void (*on_drop_files)(void *ctx, const char *paths_json);
+    void (*on_visible)(void *ctx, bool visible);
     void (*on_release_leaving)(void *ctx);
     void (*on_send_keys_index)(void *ctx, int index);
     void (*on_shut_down)(void *ctx);
     void (*on_resources_visible)(void *ctx, bool visible);
     void (*on_toggle_stats)(void *ctx);
     void (*on_start_machine)(void *ctx);
+    void (*on_continue_machine)(void *ctx);
     void (*on_report_problem)(void *ctx);
     void (*on_open_preferences)(void *ctx);
     void (*on_capture_device)(void *ctx, bool camera);
@@ -56,7 +58,7 @@ typedef struct GHScreenUI GHScreenUI;
 void gh_screen_app_run(double quit_after_secs, void (*on_ready)(void *), void *ctx);
 void gh_screen_app_terminate(void);
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb);
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden);
 void gh_screen_ui_destroy(GHScreenUI *ui);
 void gh_screen_ui_set_media_state(GHScreenUI *ui, bool camera, bool enabled, bool pending, const char *notice);
 void gh_screen_ui_set_volume(GHScreenUI *ui, int level, bool muted, const char *notice);
@@ -103,7 +105,7 @@ void gh_screen_ui_set_cursor(
 void gh_screen_ui_make_first_responder(GHScreenUI *ui, bool capture);
 
 GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface);
-void gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event);
+bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event);
 GHPixelFormat gh_screen_presenter_update_slots(
     GHScreenUI *ui,
     uint32_t generation,
@@ -120,6 +122,7 @@ bool gh_screen_presenter_present_metal(
     uint32_t generation,
     uint32_t slot,
     uint64_t wait_value,
+    bool *missing_event,
     uint64_t host_time,
     void (*on_completed)(void *ctx, uint32_t gen, uint32_t slot),
     void (*on_presented)(void *ctx, uint64_t host_time, double presented_secs),
@@ -150,7 +153,12 @@ char *gh_screen_prefs_string(const char *suite_or_null, const char *key, const c
 char *gh_screen_bundle_wording_path(void);
 
 int64_t gh_screen_pasteboard_change_count(void);
-char *gh_screen_pasteboard_get_string(void);
+uint8_t *gh_screen_read_item(bool rich, bool images, int *kind, size_t *len);
+bool gh_screen_put_item(int kind, const uint8_t *bytes, size_t len);
+void gh_screen_confirm_files(GHScreenUI *ui, int64_t change);
+uint64_t gh_screen_drag_id(GHScreenUI *ui);
+bool gh_screen_receive_files(GHScreenUI *ui, const char *json, uint64_t drag);
+int gh_screen_test_pasteboard(void);
 void gh_screen_pasteboard_set_string(const char *text);
 
 /* Native self-tests called by Rust cargo test */

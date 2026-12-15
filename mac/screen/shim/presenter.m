@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#import "screen_shim.h"
+#import "screen_objc.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -25,20 +25,22 @@ static NSString *const kSurfaceShaderSource =
     @"}\n"
     @"fragment half4 sampleSurface(VertexOut in [[stage_in]],\n"
     @"                             texture2d<float> surfaceTex [[texture(0)]],\n"
-    @"                             sampler samp [[sampler(0)]]) {\n"
-    @"    float4 color = surfaceTex.sample(samp, in.uv);\n"
+    @"                             constant float4 &crop [[buffer(0)]], sampler samp [[sampler(0)]]) {\n"
+    @"    float2 size = float2(surfaceTex.get_width(), surfaceTex.get_height());\n"
+    @"    float2 xy = clamp(in.uv * crop.zw, float2(0.5), crop.zw - 0.5);\n"
+    @"    float4 color = surfaceTex.sample(samp, (crop.xy + xy) / size);\n"
     @"    return half4(half3(color.rgb), 1.0h);\n"
     @"}\n";
 
-@interface GHMetalPresenter : NSObject
+@implementation GHAppTarget
+@end
+
+@interface GHMetalPresenter ()
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 @property (nonatomic, strong) id<MTLRenderPipelineState> sdrPipeline;
 @property (nonatomic, strong) id<MTLRenderPipelineState> hdrPipeline;
-@property (nonatomic, strong) id<MTLSharedEvent> sharedEvent;
-@property (nonatomic, strong) CAMetalLayer *metalLayer;
-@property (nonatomic, strong) CALayer *pictureLayer;
 @property (nonatomic, assign) GHPixelFormat currentFormat;
 @end
 
@@ -253,15 +255,56 @@ static id<MTLRenderPipelineState> make_pipeline(
 - (BOOL)presentMetalSlot:(uint32_t)slot
               generation:(uint32_t)gen
                waitValue:(uint64_t)waitValue
+            missingEvent:(bool *)missingEvent
                 hostTime:(uint64_t)hostTime
              onCompleted:(void (*)(void *, uint32_t, uint32_t))onCompleted
              onPresented:(void (*)(void *, uint64_t, double))onPresented
                    cbCtx:(void *)cbCtx
 {
     @autoreleasepool {
+        // Take one strong snapshot for both the guard and the encoded wait.
+        id<MTLSharedEvent> event = waitValue ? self.sharedEvent : nil;
+        *missingEvent = waitValue && !event;
+        if (*missingEvent) return NO;
         if (!_metalLayer || !_queue) return NO;
         id<MTLTexture> tex = [self textureAtSlot:slot generation:gen];
         if (!tex) return NO;
+
+        // A single command buffer and a single completion own the rmframes slot
+        // across every window. Targets are immutable snapshots from AppKit.
+        NSArray<GHAppTarget *> *targets = self.appTargets;
+        if (targets) {
+            id<MTLCommandBuffer> batch = [_queue commandBuffer];
+            if (!batch) return NO;
+            if (event) [batch encodeWaitForEvent:event value:waitValue];
+            for (GHAppTarget *target in targets) {
+                CGRect rect = target.crop;
+                if (target.screen.width != tex.width || target.screen.height != tex.height ||
+                    rect.origin.x < 0 || rect.origin.y < 0 || rect.size.width < 1 || rect.size.height < 1 ||
+                    CGRectGetMaxX(rect) > tex.width || CGRectGetMaxY(rect) > tex.height) continue;
+                id<CAMetalDrawable> draw = [target.layer nextDrawable];
+                if (!draw) continue;
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = draw.texture;
+                pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [batch renderCommandEncoderWithDescriptor:pass];
+                float crop[] = {rect.origin.x, rect.origin.y, rect.size.width, rect.size.height};
+                [enc setRenderPipelineState:_sdrPipeline];
+                [enc setFragmentBytes:crop length:sizeof crop atIndex:0];
+                [enc setFragmentTexture:tex atIndex:0];
+                [enc setFragmentSamplerState:_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+                [batch presentDrawable:draw];
+            }
+            [batch addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                (void)cb;
+                if (onCompleted) onCompleted(cbCtx, gen, slot);
+            }];
+            [batch commit];
+            return YES;
+        }
 
         CGSize dsize = _metalLayer.drawableSize;
         if (dsize.width < 1 || dsize.height < 1) return NO;
@@ -280,8 +323,8 @@ static id<MTLRenderPipelineState> make_pipeline(
         id<MTLCommandBuffer> cmd = [_queue commandBuffer];
         if (!drawable || !cmd) return NO;
 
-        if (_sharedEvent && waitValue > 0) {
-            [cmd encodeWaitForEvent:_sharedEvent value:waitValue];
+        if (event) {
+            [cmd encodeWaitForEvent:event value:waitValue];
         }
 
         double pw = (double)tex.width, ph = (double)tex.height;
@@ -301,6 +344,8 @@ static id<MTLRenderPipelineState> make_pipeline(
         id<MTLRenderPipelineState> pipe = (_metalLayer.pixelFormat == MTLPixelFormatRGBA16Float) ? _hdrPipeline : _sdrPipeline;
         [enc setRenderPipelineState:pipe];
         [enc setViewport:(MTLViewport){ vx, vy, vw, vh, 0.0, 1.0 }];
+        float full[] = {0, 0, (float)pw, (float)ph};
+        [enc setFragmentBytes:full length:sizeof full atIndex:0];
         [enc setFragmentTexture:tex atIndex:0];
         [enc setFragmentSamplerState:_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -347,6 +392,16 @@ GHPixelFormat gh_screen_detect_surface_format(IOSurfaceRef surface) {
     if (fmt == 0x52476841u) return GH_FMT_RGHA16F;
     if (fmt == 0x6c313072u) return GH_FMT_PQ10;
     return GH_FMT_BGRA8;
+}
+
+int gh_screen_test_missing_event(void) {
+    @autoreleasepool {
+        GHMetalPresenter *p = [[GHMetalPresenter alloc] initWithParentLayer:nil];
+        bool missing = false;
+        BOOL ok = [p presentMetalSlot:0 generation:1 waitValue:42 missingEvent:&missing
+                             hostTime:0 onCompleted:NULL onPresented:NULL cbCtx:NULL];
+        return !ok && missing ? 0 : -1;
+    }
 }
 
 int gh_screen_test_rgha_edr_and_metal(void) {

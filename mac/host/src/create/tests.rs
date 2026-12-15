@@ -42,24 +42,119 @@ impl Scratch {
             disk: self.source("in.img", b"disk"),
             firmware_code: self.source("in-code.fd", b"code"),
             firmware_vars: self.source("in-vars.fd", b"vars"),
-            option_rom: None,
             disk_folder: None,
             host_memory_mb: 16384,
             host_cores: 10,
         }
     }
+
+    fn linux_request(&self) -> NewMachine {
+        let mut request = self.request("Alpine");
+        let mut iso = vec![0u8; 17 * 2048];
+        iso[16 * 2048 + 1..16 * 2048 + 6].copy_from_slice(b"CD001");
+        request.disk = self.source("alpine, aarch64.iso", &iso);
+        request
+    }
+}
+
+#[test]
+fn linux_iso_boots_the_read_only_disc_until_ejected_and_keeps_the_disk() {
+    let s = Scratch::new();
+    let request = s.linux_request();
+    let machines = s.machines();
+    let id = create_linux_iso(&machines, &request, 8).unwrap();
+    let machine = store::find(&machines, &id).unwrap();
+    let iso = request.disk.canonicalize().unwrap();
+    assert_eq!(linux_iso(&machine), Some(iso.as_path()));
+    assert_eq!(fs::metadata(&machine.disk).unwrap().len(), 8 * GIB);
+    let args = crate::launch::qemu_args(machine.launch.as_ref().unwrap());
+    assert!(args.iter().any(|a| a.contains("media=cdrom,readonly=on") && a.contains("alpine,, aarch64.iso")));
+    assert!(args.iter().any(|a| a.contains("drive=cd,bootindex=0")));
+    assert!(args.iter().any(|a| a.ends_with("/serial.sock,server=on,wait=off")));
+    assert!(args.iter().any(|a| a == "chardev:console"));
+    assert!(!args.iter().any(|a| a == "-kernel" || a == "-initrd" || a == "-append"));
+    assert!(!machines.join(&id).join(crate::install::state::STATE_FILE).exists());
+
+    eject_linux_iso(&machines, &id).unwrap();
+    let after = store::find(&machines, &id).unwrap();
+    assert_eq!(linux_iso(&after), None);
+    assert!(after.launch.as_ref().unwrap().installer.is_none());
+    assert!(after.launch.as_ref().unwrap().manual_linux);
+    assert_eq!(after.disk, machine.disk);
+    assert_eq!(fs::metadata(&after.disk).unwrap().len(), 8 * GIB);
+    assert!(iso.is_file());
+    assert!(eject_linux_iso(&machines, &id).is_err());
+}
+
+#[test]
+fn linux_iso_refuses_invalid_media_or_disk_sizes_before_making_a_machine() {
+    let s = Scratch::new();
+    let machines = s.machines();
+    let mut request = s.linux_request();
+    assert!(create_linux_iso(&machines, &request, 0).is_err());
+    assert!(create_linux_iso(&machines, &request, u64::MAX).is_err());
+    request.disk = s.source("bad.iso", &[0; 17 * 2048]);
+    assert!(create_linux_iso(&machines, &request, 8).unwrap_err()[0].contains("ISO"));
+    request.disk = s.0.join("missing.iso");
+    assert!(create_linux_iso(&machines, &request, 8).is_err());
+    assert_eq!(fs::read_dir(&machines).unwrap().count(), 0);
+}
+
+#[test]
+fn linux_iso_uses_the_selected_disk_folder_and_preserves_a_file_already_there() {
+    let s = Scratch::new();
+    let machines = s.machines();
+    let mut request = s.linux_request();
+    let external = s.0.join("external");
+    fs::create_dir(&external).unwrap();
+    request.disk_folder = Some(external.clone());
+    let target = external.join("alpine.img");
+    fs::write(&target, b"existing").unwrap();
+    assert!(create_linux_iso(&machines, &request, 8).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    assert_eq!(fs::read_dir(&machines).unwrap().count(), 0);
+    fs::remove_file(&target).unwrap();
+    let id = create_linux_iso(&machines, &request, 8).unwrap();
+    let machine = store::find(&machines, &id).unwrap();
+    assert_eq!(Path::new(&machine.disk), target.canonicalize().unwrap());
+    assert_eq!(fs::metadata(&target).unwrap().len(), 8 * GIB);
+    assert!(!machines.join(&id).join(DISK_FILE).exists());
+}
+
+#[test]
+fn linux_iso_eject_refuses_running_and_managed_installs_and_tolerates_a_moved_disc() {
+    use crate::{agent::PID_FILE, install::state::STATE_FILE, process};
+    let s = Scratch::new();
+    let request = s.linux_request();
+    let machines = s.machines();
+    let id = create_linux_iso(&machines, &request, 8).unwrap();
+    let run = store::run_folder(&machines, &id);
+    fs::create_dir_all(&run).unwrap();
+    let me = process::identify(std::process::id() as i32).unwrap();
+    process::write_file(&run.join(PID_FILE), &me).unwrap();
+    assert!(eject_linux_iso(&machines, &id).is_err());
+    fs::remove_file(run.join(PID_FILE)).unwrap();
+    let state = machines.join(&id).join(STATE_FILE);
+    fs::write(&state, "{}").unwrap();
+    assert!(eject_linux_iso(&machines, &id).is_err());
+    fs::remove_file(state).unwrap();
+    fs::remove_file(request.disk).unwrap();
+    let launch = store::find(&machines, &id).unwrap().launch.unwrap();
+    assert!(launch.problem().unwrap().contains("eject"));
+    eject_linux_iso(&machines, &id).unwrap();
 }
 
 #[test]
 fn a_good_request_makes_a_machine_the_store_reads() {
     let s = Scratch::new();
-    let mut request = s.request("Windows 11");
-    request.option_rom = Some(s.source("in.rom", b"rom"));
+    let request = s.request("Windows 11");
     let id = create(&s.machines(), &request).unwrap();
     assert_eq!(id, "windows-11");
     let folder = s.machines().join(&id);
     assert_eq!(fs::read(folder.join("disk.img")).unwrap(), b"disk");
-    assert_eq!(fs::read(folder.join("option.rom")).unwrap(), b"rom");
+    let file: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(folder.join(MACHINE_FILE)).unwrap()).unwrap();
+    assert!(file.get("graphics").is_none() && file.get("option_rom").is_none());
     let listing = store::list(&s.machines()).unwrap();
     assert!(listing.skipped.is_empty());
     let machine = &listing.machines[0];
@@ -150,8 +245,8 @@ fn a_support_folder_with_no_room_for_sockets_is_said_plainly() {
 fn a_failed_copy_leaves_no_folder() {
     let s = Scratch::new();
     let mut request = s.request("F");
-    // Passes the checks (it is a file) but cannot be read as one while copying.
-    request.option_rom = Some(s.0.clone());
+    // A folder where a file belongs.
+    request.firmware_vars = s.0.clone();
     assert!(!problems(&s.machines(), &request).is_empty());
     assert!(create(&s.machines(), &request).is_err());
     assert_eq!(fs::read_dir(s.machines()).unwrap().count(), 0);
@@ -199,24 +294,6 @@ fn hardware_is_changed_within_the_macs_size_and_nothing_else_moves() {
     // A refused change leaves the file as it was.
     assert_eq!(store::find(&s.machines(), &id).unwrap().cores, 2);
     assert!(set_hardware(&s.machines(), "nope", 2, 4096, 10, 16384).is_err());
-}
-
-#[test]
-fn a_new_machine_is_guarded_and_graphics_can_be_moved_and_a_missing_key_reads_as_guarded() {
-    let s = Scratch::new();
-    let id = create(&s.machines(), &s.request("G")).unwrap();
-    assert_eq!(store::find(&s.machines(), &id).unwrap().graphics, "guarded");
-    set_graphics(&s.machines(), &id, "qemu").unwrap();
-    let machine = store::find(&s.machines(), &id).unwrap();
-    assert_eq!(machine.graphics, "qemu");
-    assert!(machine.startable);
-    assert!(set_graphics(&s.machines(), &id, "magic").is_err());
-    // A file from before the setting existed.
-    let file = s.machines().join(&id).join(MACHINE_FILE);
-    let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-    settings.as_object_mut().unwrap().remove("graphics");
-    fs::write(&file, settings.to_string()).unwrap();
-    assert_eq!(store::find(&s.machines(), &id).unwrap().graphics, "guarded");
 }
 
 #[test]

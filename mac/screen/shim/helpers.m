@@ -50,7 +50,7 @@ void gh_screen_app_terminate(void) {
 
 static NSUserDefaults *defaults_for(const char *suite_or_null);
 
-GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb) {
+GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const char *defaults_suite, GHScreenCallbacks cb, bool hidden) {
     NSString *titleStr = title ? [NSString stringWithUTF8String:title] : @"Screen";
     GHScreenView *view = [[GHScreenView alloc] initWithTitle:titleStr callbacks:cb];
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView;
@@ -76,7 +76,7 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     [win standardWindowButton:NSWindowZoomButton].hidden = YES;
 
     [win center];
-    [win makeKeyAndOrderFront:nil];
+    if (!hidden) [win makeKeyAndOrderFront:nil];
 
     GHAppDelegate *del = (GHAppDelegate *)NSApp.delegate;
     if ([del respondsToSelector:@selector(setOnWillTerminate:)]) {
@@ -88,6 +88,9 @@ GHScreenUI *gh_screen_ui_create(const char *title, const char *subtitle, const c
     ui->view = view;
     ui->window = win;
     ui->presenter = view.presenter;
+#ifdef GH_TEST_FULL_DRAG
+    GHTestAttach(ui);
+#endif
     return ui;
 }
 
@@ -135,7 +138,8 @@ void gh_screen_ui_set_empty(GHScreenUI *ui, bool show_empty, const char *msg, in
         v.emptyLabel.stringValue = text;
         v.emptyActionKind = action_kind;
         v.emptyActionBtn.hidden = (action_kind == 0);
-        v.emptyActionBtn.title = (action_kind == 2) ? @"Report a Problem…" : @"Start";
+        v.emptyOverlay.layer.backgroundColor = action_kind == 3 ? [NSColor colorWithWhite:0 alpha:0.83].CGColor : NULL;
+        v.emptyActionBtn.title = action_kind == 3 ? @"Continue" : (action_kind == 2 ? @"Report a Problem…" : @"Start");
         v.emptyActionBtn.enabled = action_enabled;
     });
 }
@@ -337,18 +341,25 @@ void gh_screen_ui_set_cursor(
     });
 }
 
-void gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
-    if (!ui || !retained_shared_event) return;
+bool gh_screen_presenter_set_shared_event(GHScreenUI *ui, void *retained_shared_event) {
+    if (!retained_shared_event) {
+        if (ui) ui->presenter.sharedEvent = nil;
+        return false;
+    }
     id handleObj = (__bridge_transfer id)retained_shared_event;
-    if (!ui->presenter || !ui->presenter.metalLayer.device) return;
+    if (!ui || !ui->presenter || !ui->presenter.metalLayer.device) return false;
     typedef id (*MakeSharedEventSel)(id, SEL, id);
     id<MTLDevice> dev = ui->presenter.metalLayer.device;
     SEL sel = NSSelectorFromString(@"newSharedEventWithHandle:");
     if ([dev respondsToSelector:sel]) {
         MakeSharedEventSel fn = (MakeSharedEventSel)[(NSObject *)dev methodForSelector:sel];
         id<MTLSharedEvent> ev = fn(dev, sel, handleObj);
-        if (ev) ui->presenter.sharedEvent = ev;
+        if (ev) {
+            ui->presenter.sharedEvent = ev;
+            return true;
+        }
     }
+    return false;
 }
 
 GHPixelFormat gh_screen_presenter_update_slots(
@@ -372,13 +383,15 @@ bool gh_screen_presenter_present_layer(GHScreenUI *ui, IOSurfaceRef surface, GHP
 }
 
 bool gh_screen_presenter_present_metal(
-    GHScreenUI *ui, uint32_t gen, uint32_t slot, uint64_t wait_value, uint64_t host_time,
+    GHScreenUI *ui, uint32_t gen, uint32_t slot, uint64_t wait_value,
+    bool *missing_event, uint64_t host_time,
     void (*on_completed)(void *, uint32_t, uint32_t),
     void (*on_presented)(void *, uint64_t, double),
     void *cb_ctx)
 {
     if (!ui || !ui->presenter) return false;
-    return [ui->presenter presentMetalSlot:slot generation:gen waitValue:wait_value hostTime:host_time
+    return [ui->presenter presentMetalSlot:slot generation:gen waitValue:wait_value
+                                    missingEvent:missing_event hostTime:host_time
                                onCompleted:on_completed onPresented:on_presented cbCtx:cb_ctx];
 }
 
@@ -480,17 +493,17 @@ char *gh_screen_bundle_wording_path(void) {
 }
 
 int64_t gh_screen_pasteboard_change_count(void) {
-    return (int64_t)NSPasteboard.generalPasteboard.changeCount;
-}
-
-char *gh_screen_pasteboard_get_string(void) {
-    return dup_nsstring([NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]);
+    return (int64_t)GHSessionBoard().changeCount;
 }
 
 void gh_screen_pasteboard_set_string(const char *text) {
     if (!text) return;
-    [NSPasteboard.generalPasteboard clearContents];
-    [NSPasteboard.generalPasteboard setString:[NSString stringWithUTF8String:text] forType:NSPasteboardTypeString];
+    [GHSessionBoard() clearContents];
+    NSString *value = [NSString stringWithUTF8String:text];
+    [GHSessionBoard() setString:value forType:NSPasteboardTypeString];
+#ifdef GH_TEST_FULL_DRAG
+    dispatch_async(dispatch_get_main_queue(), ^{ GHTestMessage(value); });
+#endif
 }
 
 int gh_screen_test_cursor_builder(void) {

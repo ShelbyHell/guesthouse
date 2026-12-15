@@ -1,28 +1,51 @@
 # Guesthouse for macOS
 
-A Mac app that runs a Windows or Ubuntu virtual machine on Apple silicon, with the machine drawing on the Mac's own GPU. The desktop window (`mac/app`) uses the shared GPUI UI (`shared/ui`), the viewer (`mac/screen`) is a standalone AppKit/Metal window with a floating top pill, and a background agent (`mac/Agent`) owns the running machines so they carry on when the app quits. It shares its rules with the Linux and Windows hosts through the crates in `shared/`, and the Mac's part of it is `mac/host`.
+A Mac app that runs Windows and Linux virtual machines on Apple silicon. Guests with a matching Kosmodrom driver can use the Mac's GPU. The desktop window (`mac/app`) uses the shared GPUI UI (`shared/ui`), the viewer (`mac/screen`) is a standalone AppKit/Metal window with a floating top pill, and a background agent (`mac/Agent`) owns the running machines so they carry on when the app quits. It shares its rules with the Linux and Windows hosts through the crates in `shared/`, and the Mac's part of it is `mac/host`.
 
 I'm saying the awkward parts first, because you should know them before you build it.
 
 ## What you should know
 
-- The graphics process, `guesthouse-pvg-host`, uses three classes of Apple's ParavirtualizedGraphics framework that Apple doesn't declare. QEMU's patch that lists them does the same. They are not a public interface, so a macOS update can break them, and then a machine has no screen until the host is changed.
 - Guesthouse isn't made, endorsed or supported by Apple. macOS and Apple silicon are theirs.
 - It is not on the App Store and won't be. The App Store's sandbox would not let it do this. You build it, or you take a build signed with a Developer ID.
 - It needs macOS 27 and a Mac with Apple silicon.
 
+## Installing Linux
+
+In **New Machine**, choose **Express Linux Install** for Ubuntu 26.04, Fedora 45 or Debian 13 with GNOME, KDE Plasma or Minimal (Weston). Guesthouse downloads the image, checks it against the distribution's published checksum and sets up the account, desktop and drivers. You can also supply a local image for the selected release. Use the ARM64 live-server ISO for Ubuntu, the generic ARM64 cloud archive for Debian or the generic aarch64 cloud image for Fedora.
+
+Choose **Custom Linux ISO** to run a distribution's own installer. Use an ARM64 (aarch64) ISO that boots via UEFI and supports the virtual hardware, including NVMe and USB. Choose the CPU count, memory and disk size, then click **Create**. Guesthouse starts the machine with a blank disk and the ISO attached read-only. Keep the ISO at its original location until you eject it.
+
+For a recognized Alpine Standard aarch64 ISO, Guesthouse attaches a temporary read-only configuration disc. It tells Alpine to load `simpledrm` when its modules become available, so the login prompt appears in the viewer. The original ISO stays unchanged. Guesthouse skips this step if the ISO already contains an Alpine configuration overlay.
+
+For the official **Kali Linux 2026.3 ARM64 installer** (`kali-linux-2026.3-installer-arm64.iso`), Guesthouse checks the image against its published SHA-256 and starts **Graphical install** directly. You still choose the disk, account and desktop. The installer uses the viewer and adds a [display rule](host/src/agent/kali-display.finish) so LightDM can start on the EFI framebuffer. The ISO stays unchanged. Other Kali images, including customized images, keep their own boot menu.
+
+With the [Kali graphics packages](../guest/drivers/linux-pvg/package/kali/README.md) in the app, choose Xfce for automatic Kosmodrom setup. The first disk boot installs both packages offline before login. The installer kernel (`7.1.5+kali-arm64`) has a prebuilt module. On the first kernel update a separate service uses Kali's configured repositories to install DKMS and matching headers. Allow the build to finish before rebooting. If the first boot already uses a newer kernel, reboot after DKMS finishes. The EFI desktop uses software rendering until a compatible module is available.
+
+If the screen stays on the boot menu or goes blank, open **Overview → Open Serial Console** and press Return. This connects Terminal to the guest's serial port. As a fallback on Alpine, sign in as `root` and run `modprobe simpledrm`.
+
+When installation finishes, shut down the guest, choose **Storage → Linux installer ISO → Eject** and start the machine from disk. If Kali reboots to the installer's language selection after reporting completion, turn the machine off there and eject the ISO before restarting. The serial console remains available while the machine runs. With a custom ISO, install your preferred desktop in the guest.
+
+On **Alpine Standard 3.25 aarch64**, builds that include the [Alpine graphics packages](../guest/drivers/linux-pvg/package/alpine/README.md) also prepare Kosmodrom for a normal `setup-alpine` installation in `sys` mode. Keep networking enabled and choose a package mirror. On the first disk boot OpenRC checks the LTS kernel version and package signatures, downloads dependencies from Alpine and loads the driver. Kosmodrom takes over the display automatically when ready. Other distributions need their own compatible driver.
+
+If the kernel does not match the bundled module, the guest can keep using `simpledrm`. Check `/var/log/guesthouse-kosm.log` in the guest. If a mirror was unavailable, reboot with networking or run `rc-service guesthouse-kosm start` before starting the desktop. An existing installation does not receive APKs just by starting it with a newer Guesthouse app.
+
 ## What works
 
-- Making a machine from a disk image, or installing Windows 11 for ARM from an ISO you give it, or Ubuntu, which it downloads and checks against Ubuntu's checksums. The app installs Ubuntu with GNOME. The agent's install request also takes Debian 13 and Fedora 45, each downloaded and checked against the sums its project publishes (`mac/host/src/install/debian.rs`, `fedora.rs`); the app doesn't offer them.
+- Making a machine from a disk image, installing Windows 11 for ARM from an ISO you give it, or installing Linux as described above.
 - Starting, shutting down and turning off a machine, with the machine's screen in a window, the keyboard and the mouse.
-- Copied text shared between the Mac and a Linux or Windows machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text only, up to 1 MiB, with a switch for each machine under Sharing, off until you turn it on (`clipboard` in its machine.json). The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the helper's install also gives vioser's port class read and write for the people signed in at the machine (and no one else) and restarts the serial device; a helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). It has been tried both ways on a Windows 11 ARM machine, with the helper started at sign-in by an administrator's account with UAC on; a standard account has not been tried.
-- Sound output for Linux and Windows machines (Intel HD Audio with a line out and no microphone), which plays through the Mac's sound when the QEMU that starts it was built with CoreAudio, as `qemu/mac/build.sh` builds it. With an older QEMU the machine has the card and is silent.
-- Shared folders for Linux (`virtio-9p` with mount tag `guesthouse-share`) and Windows (`guesthouse-share` WebDAV over NAT networking).
-- Hardware video decode for Windows guests, H.264 and HEVC, through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine, and the guest reaches it over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), that takes H.264 or HEVC and gives NV12. The Windows driver package doesn't carry it yet, so a guest has it only once it is built and registered there by hand.
+- Copied text shared between the Mac and a Linux or Windows machine while its window is open: what you copy on the Mac can be pasted in the machine once you are at its window, and what is copied there on the Mac. Text up to 1 MiB, with a switch for each machine under Sharing, off until you turn it on (`clipboard` in its machine.json). The guest's end is a helper in the Linux driver package's desktop (`guest/drivers/linux-pvg/package/desktop/clipboard`), which needs `wl-clipboard`. The way back to the Mac needs a desktop with Wayland's data-control protocol, which Plasma has; it has been tried with Fedora and Plasma only. A Windows machine's end is `guest/drivers/windows-pvg/clipboard/`, which its install compiles in the guest and starts at every sign-in; it needs virtio-win's serial driver (`vioser`), which the install takes from virtio-win's pinned ISO and puts in at the first logon. The helper runs with the person's ordinary rights, and vioser's ports let only SYSTEM and administrators open them, so the helper's install also gives vioser's port class read and write for the people signed in at the machine (and no one else) and restarts the serial device; a helper that is in but whose port is still shut to them is reported as not in (`0xportclosed`). On Windows 11 ARM the helper started automatically at sign-in for both an administrator with UAC enabled and a local standard user. The standard user copied files in both directions with two tabs open in the same Explorer window.
+- With the Windows v2 helper the same switch shares screenshots (PNG, TIFF on the Mac and bitmap on Windows), RTF with plain text, and file copies. Install Clipboard Support or a driver update offers the new helper on older Windows installations. Sign out and back in if prompted. Copy files in Finder, focus the viewer and confirm before pasting in Explorer. Files copied in Explorer become temporary file URLs on the Mac. Paste before closing the viewer or turning sharing off.
+- For a copy into Windows, bring a local Explorer folder to the foreground and drag Finder items onto the viewer. The helper copies to the selected tab. Keep the same tab and folder open until the copy finishes. If the helper cannot identify the tab or detects a tab change, it cancels the drop. When another application is in front, the destination is the Windows Desktop. It adds a number on conflicts. To copy out, use an unlocked pointer and hold an Explorer drag on the Mac target at the middle of the right edge until the Mac drag takes over, then release over Finder. Escape cancels a pending transfer. A completed copy stays in place. The older explicit drop to the guest Desktop remains available without the new clipboard channel and flattens folders.
+- Each binary item is limited to 64 MiB including the file tree, with up to 100 entries and 32 levels. Links are rejected. Images are limited to 32 million pixels, RTF to 4 MiB plus the text. A copied tree carries names, directories and file contents only. The session helper and Mac verify SHA-256 before publishing. See [the Windows transfer notes](../guest/drivers/windows-pvg/clipboard/README.md).
+- Linux and Windows machines have Intel HD Audio with a line out. It plays through the Mac when QEMU has CoreAudio support and `sound` in the machine's `machine.json` is on (the default). Otherwise the card is still present and silent.
+- With the machine off, use `guesthouse-vm set MACHINE disk-flush full`, `fsync` or `none`. Check the saved choice with `guesthouse-vm show MACHINE`. The `disk_flush` setting in `machine.json` applies to the main image, writable extra disks and the USB stick. The default `fsync` keeps the existing macOS sync behaviour, which can leave data in the drive's write cache. `full` also asks the drive to empty that cache, which can slow frequent writes. It requires QEMU patch 0022 and a filesystem that supports `F_FULLFSYNC`. A failed full flush reports an I/O error. **Only use `none` for disposable data.** It ignores guest flushes and a crash can corrupt the disk.
+- The screen viewer can share the Mac's default microphone or camera with a running Linux or Windows machine. Each input starts off. Use its button in the screen window's top controls and grant Guesthouse Microphone or Camera access when macOS asks. These controls are per viewer and are not saved in `machine.json`. QEMU needs its Guesthouse USB microphone and camera patches (0016 and 0017). It plugs in a USB Audio Class microphone or a USB Video Class camera until you turn the input off or close the viewer. The Rust viewer's media path has fixture coverage and the USB devices were exercised in Fedora. End-to-end capture on Windows with the Rust viewer has not been verified.
+- Shared folders for Linux (9p by default, with optional VirtIO-FS) and Windows (`guesthouse-share` WebDAV over NAT networking).
+- Hardware video decode for Windows guests, H.264 and HEVC, through VideoToolbox in `guesthouse-vdec` (`mac/vdec/`). The agent starts it with each Windows machine when the helper binary is available, and the guest reaches it over the virtio-serial port `com.ruxn.guesthouse.vdec`. The guest's end is a Media Foundation decoder, `ruxnmft` (`guest/drivers/windows-pvg/ruxnmft/`), that takes H.264 or HEVC and gives NV12. Guesthouse Graphics setup registers it for ARM64, x64 and x86 programs. The transform and the Mac negotiate presentation order and lossless LZ4 blocks on the serial port. A peer from before this negotiation still uses raw NV12 in decode order.
+- For a Linux machine on NAT, the Large MTU switch in Network (off by default) sets the size at the next start. `"large_mtu": true` in `machine.json` asks for a 32768-byte MTU on the link to QEMU. The agent leaves the usual MTU in place unless QEMU advertises `mtu=` for `-netdev user` (patch 0020). TCP to the outside uses separate Mac sockets. Large UDP datagrams can still fragment or fail on the outside network.
 - A Linux machine's processors in x86's memory ordering, for x86 programs under FEX: `"tso": true` in the machine's `machine.json` (no window sets it yet). The QEMU must have `-accel hvf,tso=on` (`qemu/mac/patches/0013-hvf-tso.patch`); the agent asks it and starts the machine without the mode, with a line in its log, when it does not know it. The guest learns it at every boot from the firmware file `opt/com.ruxn.guesthouse/tso`, which is there only when the mode is on; FEX's own ordering can be turned off in the guest then, and only then (`FEX_TSOENABLED=0`). The Linux driver package's desktop does that at every boot before anyone signs in (`guest/drivers/linux-pvg/package/desktop/fex-ordering`): `FEX_TSOENABLED=0` for every session while the file says 1, `1` otherwise. Tried with Fedora 45 and Plasma.
-- A choice for each Linux machine under Hardware, Graphics, of how its programs reach the GPU: Kosmodrom or PVG (`guest_graphics` in its `machine.json`, `kosm` or `pvg`). The guest is told at every start as the firmware file `opt/com.ruxn.guesthouse/graphics`, and the Linux driver package writes it into the `default` line of `/etc/guesthouse/graphics.conf` before the desktop starts, so a change counts from the next start. A machine the app installs starts with Kosmodrom; one without the key is told nothing and keeps the guest's own file. From driver package 0.1.16 on a guest's programs take Kosmodrom whatever it is told (it has no other way for them, and without this Mac's Kosmodrom they draw in software); an older package's go through the device when told `pvg` or when this Mac has no Kosmodrom. Windows machines have no such choice.
-- On guarded Windows machines, driver package 0.3.239 introduces live resize on the standalone Kosmodrom display. During setup the Mac selects the device when the package carries the session helper. On subsequent starts it uses the driver version Windows reported. The helper applies window and fullscreen size changes at sign-in while the miniport keeps the monitor connected. An explicit `graphics_device` setting takes precedence.
-- A Linux machine gets a graphics device with Kosmodrom's part alone once its guest has a driver for it: QEMU's `pvg-fwd` with `kosm-only=on`, an identity of its own (1af4:10f1) and no ParavirtualizedGraphics device behind it, and a graphics process started with `--kosm-only` that makes no device of Apple's framework. Its programs, its buffers and its whole display go through Kosmodrom (protocol 1.9, where the helper keeps the guest's surfaces itself), so the guest needs a driver package that knows this device. The firmware's picture comes from `kosmfb.rom` (`mac/pvgfb` built for this device), the machine's own if its folder has one and else the app's; without it the start is dark until the guest's kernel driver is up. A guest whose module does not know the device has no desktop on it, so a machine moves by a rule (`mac/host/src/graphics_device.rs`): it has the device when the driver version its guest last reported is 0.1.16 or newer, and keeps Apple's device until then, while it is being installed, when Graphics under Hardware is PVG, and when this start's QEMU or graphics process cannot make the device. `"graphics_device": "pvg"` or `"kosm"` in its `machine.json` says the device by hand and is never changed. A snapshot keeps the reported version with the disk and going back puts it back, so a disk from before a driver went in starts on the device its module knows.
+- Every machine's graphics device is Kosmodrom's: QEMU's `pvg-fwd` with `kosm-only=on`, a PCI function of its own (1af4:10f1), and the graphics process `guesthouse-pvg-host`, which loads `libkosm_host.dylib` and runs the guest's work on Metal 4. The guest's programs, its buffers and its whole display go through Kosmodrom (protocol 1.9), so a guest needs a driver package that knows this device: Windows 0.3.239 or newer, Linux 0.1.16 or newer. A guest with an older one starts with the firmware's picture only, until its driver is updated. The firmware's picture comes from `kosmfb.rom` (`mac/kosmfb`), beside QEMU's firmware in the app. Every Linux guest is told `kosm` at every start as the firmware file `opt/com.ruxn.guesthouse/graphics`. The `graphics`, `graphics_device`, `default_graphics_device`, `guest_graphics` and `option_rom` keys of an older `machine.json` are ignored.
 - The Windows graphics driver and the Ubuntu one, installed at the end of an install. The Windows driver is test signed, so a Windows guest runs with test signing on.
 - Viewing a machine from another device, with pairing. It needs `rmhost`, which is in `mac/rmhost` and built with `sh mac/rmhost/build.sh`.
 - Sending a bug report, with a preview of what is in it first.
@@ -30,14 +53,42 @@ I'm saying the awkward parts first, because you should know them before you buil
 
 ## What doesn't work yet
 
-- There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. The Windows and Linux guest driver packages are published, and an install downloads them.
-- Windows needs an installer you download yourself. Microsoft's page can't be automated.
-- No machine has a microphone.
+- There is no stable release yet, only nightly builds. The nightly builds are signed with a Developer ID and notarised. Automatic installs download the published Windows or Linux guest driver packages.
+- Windows 11 Pro ARM64 Express opens Microsoft’s download page and checks the ISO you select. Complete licence and account prompts inside Windows. See [the Windows install guide](../docs/mac-host.md#a-windows-install).
 - There is no video encode for a guest, and the Windows driver offers Direct3D 11 no video decoder (it reports no decoder profiles), so only Media Foundation reaches the decode.
 - A snapshot of a running machine. A machine has to be turned off to take one or go back to one, and its disk has to be on an APFS volume with its folder.
 - An install doesn't set a guest up for sound yet. A Fedora guest sees the card and has no driver for it until `kernel-modules` is installed for its kernel, as Fedora's cloud image leaves the sound drivers out, and it has no sound server.
 - The screen window doesn't pass every key to the guest. Command-Tab, Mission Control, and the Globe key stay with the Mac.
 - It has been tried on one Mac and one kind of GPU. Expect rough edges.
+
+## Choosing an extra disk controller on Linux
+
+The boot disk and new data disks use NVMe. For a Linux guest with the
+`virtio_pci` and `virtio_blk` drivers, you can change the controller of
+an individual data disk. Shut the machine down first. In Storage under Virtual Disks,
+choose NVMe or VirtIO block with an I/O thread below the disk's path.
+For the command line, check the disk number
+against its path each time, as removing a disk renumbers later entries.
+
+```sh
+guesthouse-vm disk Fedora list
+guesthouse-vm disk Fedora controller 1 virtio-blk-iothread
+```
+
+The app shows the controller next to each disk not on NVMe. Use `virtio-blk`
+for QEMU's main event loop or `virtio-blk-iothread` for one non-polling
+IOThread shared by the disks using that setting. Each VirtIO disk gets
+one queue per virtual CPU up to four. The raw image and its read-only
+setting stay the same. To switch back, run
+`guesthouse-vm disk Fedora controller 1 nvme` while the machine is off.
+
+Linux device names and by-id links change with the controller. Check
+`/etc/fstab` and use filesystem UUIDs or partition UUIDs before switching.
+The selection travels with a duplicate or export. An app from before
+this setting ignores it and starts the disk on NVMe, so the guest sees
+the same data under a different device name. Machine snapshots do not
+back up extra disk data. Windows guests keep NVMe: the Mac's Windows
+install does not bring virtio-win's disk driver (viostor).
 
 ## Build
 
@@ -55,14 +106,102 @@ The core's tests run without a guest:
 cargo test -p guesthouse-host-mac
 ```
 
+## Experimental VirtIO-FS for Linux
+
+Use a trusted Linux guest and a dedicated folder owned by your Mac account. The
+[standard Mac QEMU build](../qemu/mac/README.md#experimental-virtio-fs) includes the
+file service. The guest needs kernel support for VirtIO-FS and the updated
+`guesthouse-share.service`. New Fedora, Ubuntu and Debian installs include the
+mount service. The guest sees the folder at `/mnt/Guesthouse`.
+
+For an existing guest, copy `guesthouse-share.sh` and `guesthouse-share.service`
+from the app's `Contents/Resources/virtiofs/` or [the installer](host/src/install/)
+into the guest while 9p is still available. Run these commands in the guest
+from the directory containing the two files, then shut it down.
+
+```sh
+sudo install -m 0755 guesthouse-share.sh /usr/local/sbin/guesthouse-share
+sudo install -m 0644 guesthouse-share.service /etc/systemd/system/
+if command -v restorecon >/dev/null; then
+    sudo restorecon -F /usr/local/sbin/guesthouse-share /etc/systemd/system/guesthouse-share.service
+fi
+sudo systemctl daemon-reload
+sudo systemctl enable guesthouse-share.service
+```
+
+With the machine off, choose the folder under **Sharing**, turn on **Read Only**
+and then **VirtIO-FS (Experimental)**. The equivalent commands on the Mac are
+
+```sh
+guesthouse-vm set NAME share "/path/to/folder"
+guesthouse-vm set NAME share-read-only on
+guesthouse-vm set NAME share-virtiofs on
+```
+
+After boot, `findmnt -M /mnt/Guesthouse` should show `guesthouse-fs`, `virtiofs`
+and `ro,nosuid,nodev` or `rw,nosuid,nodev`. The service exposes ordinary files
+and directories on the same volume owned by your Mac account. It skips
+symlinks, multiply linked files and special files.
+
+### Choosing access
+
+The share starts read-only with dotfiles hidden. Two separate choices under
+**Sharing** work while the machine is off.
+
+- **Read Only** off (`guesthouse-vm set NAME share-read-only off`) lets the
+  guest change and delete files. Writes affect the Mac immediately, even in a
+  throwaway machine. There is no quota. Guest snapshots do not protect the folder.
+- **Project Files** on (`guesthouse-vm set NAME share-project-files on`) exposes
+  **all dotfiles**, including `.git`, `.vscode`, editor temporary files and
+  `.env`. Remove secrets first. With write access the guest can change Git
+  configuration and hooks that may run code on the Mac. Use a separate working
+  copy that you trust and can restore.
+
+Both choices are tied to the selected directory. Choosing a folder again or
+switching back to 9p turns **Read Only** back on and **Project Files** off.
+Replacing the directory invalidates the grants for the new directory. Check
+the effective settings with `guesthouse-vm show NAME`.
+
+### Git and editors
+
+Ordinary shares expose files to all guest users. New Mac files are private
+(0600) and directories use 0700. Project Files presents the Mac owner's
+permissions to the first Linux user (UID and GID 1000). It does not change
+ownership on the Mac or isolate the files from guest administrators. Use
+`id -u` in Linux to check which account owns the project in the guest.
+
+With both Project Files and writes enabled, Git can create read-only objects
+and track the executable bit. Editors can save via hidden files and atomic
+rename. Linux can set access and modification times and change owner permissions
+below the share root. Creating entries and changing permissions only keeps
+owner bits, so `chmod 755` produces 0700 on the Mac. Files must remain readable
+by the owner and directories must remain readable and searchable. Special
+bits, changing ownership, links, extended attributes and shared writable
+memory mappings are unsupported.
+
+Before handling guest requests, `guesthouse-fsd` enters a
+[macOS sandbox](../qemu/mac/README.md#file-service-sandbox) for the chosen
+folder. If that fails, the share stays unavailable. Keep sensitive files,
+including hidden ones, out of the folder. Leave the root in place. Avoid
+simultaneous edits and moving items outside the folder while sharing. An open
+file may remain readable after a move or replacement.
+
+If the mount fails, check `systemctl status guesthouse-share.service` in Linux.
+Use matching builds of QEMU and the file service, and update the guest mount
+script even if read-only VirtIO-FS already worked. There is no automatic
+fallback. To return to 9p, shut down the machine and run
+`guesthouse-vm set NAME share-virtiofs off`. Enable writes separately for 9p
+if desired.
+
 ## Where things are
 
 - `mac/host/` is the Rust core: machines, the agent, installs, reports, the rules of the app's pages. The agent's Swift shell calls it through `mac/host/include/guesthouse_core.h`.
+- `mac/helper/` (`guesthouse-helper-mac`) is what the helpers that serve a machine share: the guest's memory, QEMU's messages, the keeper, their sandboxes.
 - `mac/app/` is the GPUI desktop app (`shared/ui`), `mac/screen/` is the standalone Rust + AppKit/Metal screen viewer, `mac/vdec/` is the VideoToolbox H.264/HEVC decode helper, `mac/Agent/` is the background agent, `mac/Shared/` is what the bundled Swift targets share, and `mac/Launchd/` holds the agent's launchd plist.
-- `mac/Tests/` are the Swift tests of how the app and the agent hold each other to a code requirement. `mac/rmframes/` is how the graphics process hands the screen to the viewer as IOSurfaces, MIT. `mac/pvgfb/` is the UEFI driver that gives a guest's firmware its screen on the graphics device, MIT; the helpers carry `pvgfb.rom` and `kosmfb.rom`.
+- `mac/Tests/` are the Swift tests of how the app and the agent hold each other to a code requirement. `mac/rmframes/` is how the graphics process hands the screen to the viewer as IOSurfaces, MIT. `mac/kosmfb/` is the MIT-licensed UEFI driver that gives a guest's firmware its screen on the graphics device. The helpers carry `kosmfb.rom`.
 
 If you add logic that doesn't touch the system, put it in a shared crate if one has it, or shape it like the other hosts' version first.
 
 ## Licence
 
-GPL-2.0-or-later, see the repo's `LICENSE`. `rmframes/` and `pvgfb/` are MIT. What I took from other projects is in `THIRD-PARTY.md` in the repo's root.
+GPL-2.0-or-later, see the repo's `LICENSE`. `rmframes/` and `kosmfb/` are MIT. What I took from other projects is in `THIRD-PARTY.md` in the repo's root.

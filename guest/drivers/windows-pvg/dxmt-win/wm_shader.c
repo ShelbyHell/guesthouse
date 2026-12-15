@@ -38,7 +38,6 @@
 #include "airconv_public.h"
 #include "winemetal_pvg.h"
 
-void wm_passprof_compiled(const void *library, size_t length, uint64_t dxbc1, uint64_t dxbc2);	// wm_internal.h
 void wm_aircache_note_store(const char *dir);
 void wm_aircache_touch_if_old(const char *path);
 
@@ -115,10 +114,9 @@ static volatile LONG cache_hits;
 static volatile LONG cache_misses;
 
 #define AIR_CACHE_MAGIC		0x43415852u	// "RXAC"
-// Raised with every change to what the translator makes of the same shader
-// (2: DXIL shift amounts taken modulo the width, 2026-12-02): a cached
-// library of an older translator must not be used.
-#define AIR_CACHE_VERSION	3u
+// Raise this and the key schema whenever translation changes. Version 4
+// keeps all declared DXIL vertex and pixel input components.
+#define AIR_CACHE_VERSION	4u
 #define AIR_CACHE_MAX_BYTES	(64u * 1024u * 1024u)
 
 static void ensure_cache_dir(void)
@@ -219,12 +217,6 @@ static struct standin_shader standin_shaders[2] = {
 static bool same_bytes(const void *a, uint64_t a_length, const void *b, uint64_t b_length)
 {
 	return a_length == b_length && !memcmp(a, b, a_length);
-}
-
-bool wm_shader_standin_library(const void *data, unsigned long long length)
-{
-	return same_bytes(data, length, tri_vert_metallib, sizeof(tri_vert_metallib)) ||
-	       same_bytes(data, length, tri_frag_metallib, sizeof(tri_frag_metallib));
 }
 
 static sm50_error_t standin_error(const char *text)
@@ -416,7 +408,6 @@ static void sha256_bytes(const void *data, size_t len, uint8_t out[32])
 
 struct wm_shader_wrap {
 	sm50_shader_t inner;
-	uint64_t dxbc_fnv;	// the name its DXBC has in a dump (wm_passprof.c)
 	uint8_t dxbc_sha[32];
 	size_t dxbc_size;
 };
@@ -545,7 +536,7 @@ static bool hash_compile_key(const char *tag, const struct wm_shader_wrap *s1,
 			     struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
 			     const char *fn, char key_hex[33])
 {
-	static const char schema[] = "ruxn-air-cache-v3";	// with AIR_CACHE_VERSION
+	static const char schema[] = "ruxn-air-cache-v4";	// with AIR_CACHE_VERSION
 	struct wm_sha256 ctx;
 	uint8_t digest[32];
 	uint32_t fn_len;
@@ -674,7 +665,6 @@ SHADER_API int SM50Initialize(const void *pBytecode, size_t BytecodeSize, sm50_s
 	}
 	w->inner = inner;
 	w->dxbc_size = BytecodeSize;
-	w->dxbc_fnv = hash;
 	sha256_bytes(pBytecode, BytecodeSize, w->dxbc_sha);
 	*ppShader = to_sm50_ptr64(w);
 	dump(hash, ".dxbc", pBytecode, BytecodeSize);
@@ -714,7 +704,6 @@ SHADER_API int SM50InitializeFoldedVertexEx(const void *pVertex, size_t VertexSi
 	}
 	w->inner = inner;
 	w->dxbc_size = VertexSize + GeometrySize;
-	w->dxbc_fnv = 0;
 	sha256_bytes(pVertex, VertexSize, pair);
 	sha256_bytes(pGeometry, GeometrySize, pair + 32);
 	sha256_bytes(pair, sizeof(pair), w->dxbc_sha);
@@ -793,7 +782,6 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 					FunctionName ? FunctionName : "", cached_size, (long)hits,
 					(long)cache_misses);
 				dump(fnv1a(cached, cached_size), ".metallib", cached, cached_size);
-				wm_passprof_compiled(cached, cached_size, w1->dxbc_fnv, w2 ? w2->dxbc_fnv : 0);
 				return 0;
 			}
 			free(cached);
@@ -832,7 +820,6 @@ static int compile_with_cache(const char *tag, sm50_shader_t s1, sm50_shader_t s
 			(unsigned long long)fnv1a(out_data, (size_t)out.Size));
 	}
 	dump(fnv1a(out_data, (size_t)out.Size), ".metallib", out_data, (size_t)out.Size);
-	wm_passprof_compiled(out_data, (size_t)out.Size, w1->dxbc_fnv, w2 ? w2->dxbc_fnv : 0);
 	return 0;
 }
 

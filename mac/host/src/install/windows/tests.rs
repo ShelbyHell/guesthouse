@@ -119,8 +119,8 @@ fn the_second_start_saves_our_display_alone_and_reports_ready() {
     assert!(!text.contains("first start ok"));
     let first = first_start_script();
     assert!(first.contains("SetDisplayConfig"));
-    assert!(first.contains("VEN_106B&DEV_EEEE"));
     assert!(first.contains("VEN_1AF4&DEV_10F1"));
+    assert!(!first.contains("VEN_106B"));
     assert!(first.contains("SDC_SAVE_TO_DATABASE"));
     assert!(first.contains(STATUS_FILE));
     let success = first.find(marker::FIRST_START).unwrap();
@@ -279,12 +279,29 @@ fn the_clipboard_helper_matches_the_mac_s_port_and_limits_and_is_installed_for_e
     assert_eq!(guesthouse_clipboard_core::MOST_CLIPBOARD_TEXT, 1 << 20);
     assert!(source.contains("MostTextBytes = 1 << 20;"));
     assert!(source.contains("AddClipboardFormatListener") && source.contains("TextDataFormat.UnicodeText"));
-    assert!(source.contains(r#""{\"hello\":1}\n""#));
+    let hello = guesthouse_clipboard_core::wire::extended_hello();
+    // A cold open and an idle probe advertise exactly the same formats.
+    let prefix = r#"{"hello":2,"#;
+    let kinds = serde_json::to_string(hello.strip_prefix(prefix).unwrap()).unwrap();
+    assert!(source.contains(&format!("const string Kinds = {kinds};")));
+    for (name, header) in [("Hello", prefix), ("Start", r#"{"hello":2,"start":true,"#)] {
+        let quoted = serde_json::to_string(header).unwrap();
+        assert!(source.contains(&format!("{name} = Encoding.ASCII.GetBytes({quoted} + Kinds)")));
+    }
+    assert!(install.contains("Microsoft.CSharp.dll"));
+    assert_eq!(crate::clipboard::MOST_DATA, 64 << 20);
+    assert!(source.contains("Limit = 64 << 20;") && source.contains("class FileTree"));
     assert!(install.contains(&format!("Join-Path $PSScriptRoot '{CLIPBOARD_SOURCE_FILE}'")));
     assert!(install.contains(r"HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
     assert!(install.contains("-OutputType WindowsApplication"));
     // C# 5 is all the compiler that comes with Windows speaks: no `$"..."` or `?.`.
-    assert!(!source.contains("$\"") && !source.contains("?."));
+    // A reserved device name such as "CONOUT$" ends in a literal dollar sign.
+    assert!(
+        !source
+            .match_indices("$\"")
+            .any(|(i, _)| { source[..i].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric()) })
+    );
+    assert!(!source.contains("?."));
 }
 
 #[test]
@@ -326,4 +343,17 @@ fn the_first_logon_registers_the_start_time_task_before_the_driver_and_the_first
     assert!(start.contains("function Get-GuesthouseDriverVersion"));
     let version = start.find(&format!("'{} '", report::version_line_start())).unwrap();
     assert!(version < start.find(marker::FIRST_START).unwrap(), "said before the install stops listening");
+}
+
+#[test]
+fn express_leaves_the_licence_and_credentials_to_windows_and_stages_network_before_sign_in() {
+    let xml = express_answers(&sample(EDITION, Some("de-DE"), None));
+    assert!(xml.contains("<AcceptEula>false</AcceptEula>"));
+    assert!(!xml.contains("nick") && !xml.contains("k7mn") && !xml.contains("ProductKey"));
+    let specialize = xml.split("pass=\"specialize\"").nth(1).unwrap().split("</settings>").next().unwrap();
+    assert!(specialize.contains("netkvm.inf"));
+    let logon = logon_script(Default::default(), true);
+    assert!(!logon.contains("AutoLogonCount"));
+    assert!(logon.contains("Get-ScheduledTask -TaskName GuesthouseStart"));
+    assert!(first_start_script().contains("guesthouse: network ready"));
 }
