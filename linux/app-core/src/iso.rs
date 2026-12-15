@@ -114,6 +114,11 @@ fn wim_metadata(path: &str, entry: &str) -> Option<String> {
     found
 }
 
+/// The images in a WIM or ESD on a disc, streamed out by 7z. Empty when the file can't be read.
+fn wim_images(path: &str, entry: &str) -> Vec<(String, String, u32, String)> {
+    wim_metadata(path, entry).as_deref().map(images_in).unwrap_or_default()
+}
+
 fn is_windows_7(images: &[(String, String, u32, String)]) -> bool {
     !images.is_empty()
         && images.iter().all(|(_, _, build, arch)| LegacyWindows::from_wim(*build, arch).is_some())
