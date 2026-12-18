@@ -46,7 +46,7 @@ ec_cc=$mingw/arm64ec-w64-mingw32-clang
 x64_cc=$mingw/x86_64-w64-mingw32-clang
 x86_cc=$mingw/i686-w64-mingw32-clang
 dxmt_clone=$root/.tools/src/dxmt
-dxmt_commit=faa73e4
+dxmt_commit=f9bff57
 
 mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/host" "$out/stick"
 
@@ -54,7 +54,7 @@ mkdir -p "$out/gen" "$out/obj" "$out/obj-ec" "$out/obj-x86" "$out/arm64x" "$out/
 if [ ! -d "$out/src" ]; then
 	test "$(git -C "$dxmt_clone" rev-parse --short=7 HEAD)" = "$dxmt_commit"
 	cp -c -R "$dxmt_clone" "$out/src"
-	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+	for p in "$src/patches/dxmt-f9bff57/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --intent-to-add "$p"
 	done
 fi
@@ -65,7 +65,7 @@ fi
 	export GIT_INDEX_FILE
 	trap 'rm -f "$GIT_INDEX_FILE"' EXIT
 	git -C "$out/src" read-tree "$dxmt_commit"
-	for p in "$src/patches/dxmt-faa73e4/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
+	for p in "$src/patches/dxmt-f9bff57/"*.diff "$src/patches/dxmt-windows-sharing.patch"; do
 		git -C "$out/src" apply --cached --whitespace=nowarn "$p"
 	done
 	git -C "$out/src" diff --exit-code > "$out/dxmt.diff.now" || {
@@ -110,11 +110,13 @@ fi
 # into a library by our own air2metallib (airconv's library writer, on the
 # Mac) and carried in winemetal as bytes (gen/helper_libraries.h).
 llvm_mac=$root/.tools/llvm15-mac
-# shellcheck disable=SC2046
-clang++ -std=c++17 -O1 -w -I"$llvm_mac/include" -I"$root/.tools/airconv-src/src/airconv" \
-	"$src/helpers/air2metallib.cpp" "$root/.tools/airconv-mac/lib/libairconv.a" -L"$llvm_mac/lib" \
-	$("$llvm_mac/bin/llvm-config" --libs irreader bitwriter core support asmparser bitreader) \
-	-lz -lcurses -lm -o "$out/host/air2metallib"
+if [ ! -x "$out/host/air2metallib" ]; then
+	# shellcheck disable=SC2046
+	clang++ -std=c++17 -O1 -w -I"$llvm_mac/include" -I"$root/.tools/airconv-src/src/airconv" \
+		"$src/helpers/air2metallib.cpp" "$root/.tools/airconv-mac/lib/libairconv.a" -L"$llvm_mac/lib" \
+		$("$llvm_mac/bin/llvm-config" --libs irreader bitwriter core support asmparser bitreader) \
+		-lz -lcurses -lm -o "$out/host/air2metallib"
+fi
 helper_names=
 for helper in "$src"/helpers/*.ll; do
 	"$out/host/air2metallib" "$helper" "$out/gen/$(basename "$helper" .ll).metallib"
@@ -177,7 +179,8 @@ wm_x86_objs=
 for file in "$src/winemetal_pvg.c" "$src/wm_objects.c" "$src/wm_resources.c" "$src/wm_views.c" "$src/wm_pipelines.c" \
 		"$src/wm_commands.c" "$src/wm_residency.c" "$src/wm_heap.c" "$src/pvg_kmt.c" "$src/wm_shader.c" \
 		"$src/wm_aircache.c" "$src/wm_surface.c" "$src/wm_trace.c" "$src/wm_kosm.c" "$src/wm_kosm_ids.c" "$src/wm_kosm_res.c" \
-		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$out/gen/stubs.c"; do
+		"$src/wm_kosm_state.c" "$src/wm_kosm_cb.c" "$src/wm_kosm_enc.c" "$src/wm_kosm_enc_bc.c" "$src/wm_gaps.c" \
+		"$out/gen/stubs.c"; do
 	base=$(basename "$file" .c)
 	# shellcheck disable=SC2086
 	"$cc" -O2 -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter $standin_flag $lab_log_flag $include -c "$file" \
@@ -530,6 +533,8 @@ for arch in arm64 x64; do
 		-ldxgi -ld3d12 -ldxguid
 	[ "$arch" != arm64 ] || "$arch_cc" -O2 -Wall -Wextra -Werror -mconsole -I"$src" "$src/d3d12cs.c" -o "$out/obj/d3d12cs.exe" \
 		-ldxgi -ld3d12 -ldxguid
+	"$arch_cc" -std=c11 -O2 -Wall -Wextra -Werror -mconsole "$src/d3d12logic.c" \
+		-o "$out/obj/d3d12logic$suffix.exe" -ld3d12 -ldxgi -ldxguid -ld3dcompiler_47
 	build_d3d12more "$arch_cc" "$suffix"
 done
 "$cc" -O2 -Wall -Wextra -Werror -mconsole "$src/d3d9tri.c" -o "$out/obj/d3d9tri.exe" \
@@ -564,6 +569,7 @@ fi
 cp "$d3d11_dll" "$d3d12_dll" "$dxgi_dll" "$out/obj/winemetal.dll" \
 	"$out/obj/d3d11share.exe" "$out/obj/d3d11share-x64.exe" "$out/obj/d3d11tri.exe" "$out/obj/d3d11tri-x64.exe" "$out/obj/d3d12tri.exe" "$out/obj/d3d12tri-x64.exe" \
 	"$out/obj/d3d12caps.exe" "$out/obj/d3d12caps-x64.exe" "$out/obj/d3d12cs.exe" "$out/obj/d3d12sm6.exe" "$out/obj/d3d12sm6-x64.exe" \
+	"$out/obj/d3d12logic.exe" "$out/obj/d3d12logic-x64.exe" \
 	"$out/obj/d3d12more.exe" "$out/obj/d3d12more-x64.exe" \
 	"$out/obj/d3d9tri.exe" "$out/obj/d3d9tri-x64.exe" \
 	"$out/obj/spin.exe" "$out/obj/memgrow.exe" "$out/obj/videoprobe.exe" "$out/obj/outprobe.exe" "$out/obj/kmtprobe.exe" \

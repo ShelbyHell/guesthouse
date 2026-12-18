@@ -84,6 +84,7 @@ mod tests {
             edition: String::new(),
             windows_disc,
             legacy_windows: None,
+            ui_language: None,
         };
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, true)).disk, 64);
         assert_eq!(sizes_for_disc(&disc(Kind::Plain, false)).disk, PLAIN_SIZES.disk);

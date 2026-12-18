@@ -16,8 +16,10 @@ mod mcp_pair;
 mod mcp_pointer;
 mod mcp_screen;
 mod open;
+mod pause;
 mod pick;
 mod plain;
+mod plugins;
 mod programs;
 mod recipes;
 mod setup;
@@ -57,6 +59,24 @@ const LOG_LINES: usize = 40;
 pub const USAGE: &str = "usage: guesthouse-vm COMMAND [MACHINE]
 
   list [--json]              each machine and what it is doing
+  plugins list [MACHINE] [--json]
+                             the plugins on this PC, and with a machine, whether each is on for it
+                             and how it runs
+  plugins install ZIP_OR_FOLDER
+                             install or replace a plugin from a ZIP or folder
+  plugins enable MACHINE PLUGIN [--yes --sha256 HASH]
+                             turn a plugin on for a machine. It says what the plugin asks for and
+                             the SHA-256 of its folder, and goes ahead only with --yes and that
+                             SHA-256. A running machine starts it at once
+  plugins disable MACHINE PLUGIN
+                             turn it off for the machine, which ends it if the machine runs
+  plugins set MACHINE PLUGIN KEY VALUE
+                             set one of a plugin's settings, for the machine or for every machine
+                             as the setting says. A running machine's plugin is told at once
+  plugins remove PLUGIN [--yes]
+                             take one of your plugins off every machine and delete it
+  plugins logs MACHINE PLUGIN
+                             where the plugin's program writes on a machine, and the end of it
   status MACHINE             one machine in full
   start MACHINE [--no-wait]  start it, saying each step until it is ready
   stop MACHINE               ask the guest to shut down, and wait for it
@@ -182,6 +202,7 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
     let out: &mut dyn Write = &mut plain;
     match parse(arguments)? {
         Command::Help => writeln!(out, "{USAGE}")?,
+        Command::Plugins(change) => plugins::run(context, &change, out)?,
         Command::List { json } => list(context, json, out)?,
         Command::Share => share::run(context, out)?,
         Command::McpScreen(name) => mcp_screen::run(context, &find(context, name)?)?,
@@ -195,6 +216,8 @@ pub fn run(context: &Context, arguments: &[String], out: &mut dyn Write) -> std:
         Command::Lean { name, wait } => recipes::lean_again(context, &find(context, name)?, wait, out)?,
         Command::ScanAll { name, wait } => recipes::scan_all(context, &find(context, name)?, wait, out)?,
         Command::Stop(name) => stop(context, &find(context, name)?, "stop", out)?,
+        Command::Pause(name) => pause::pause(context, &find(context, name)?, out)?,
+        Command::Continue(name) => pause::go_on(context, &find(context, name)?, out)?,
         Command::RefreshClean(name) => snapshots::refresh_clean(context, &find(context, name)?, out)?,
         Command::Off(name) => stop(context, &find(context, name)?, "force", out)?,
         Command::Log(name) => show_log(context, &find(context, name)?, out)?,
@@ -265,6 +288,9 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
         }
     }
     let (machines, unreadable) = load_all(context);
+    for machine in &machines {
+        pause::reconcile_machine(context, machine);
+    }
     if json {
         let items: Vec<serde_json::Value> = machines
             .iter()
@@ -315,6 +341,7 @@ fn list(context: &Context, json: bool, out: &mut dyn Write) -> Result<()> {
 }
 
 fn show_status(context: &Context, machine: &Machine, out: &mut dyn Write) -> Result<()> {
+    pause::reconcile_machine(context, machine);
     let found = status(context, machine);
     writeln!(out, "Name:  {}", machine.name)?;
     writeln!(out, "Id:    {}", machine.id)?;
@@ -411,6 +438,7 @@ fn start(context: &Context, machine: &Machine, wait: bool, out: &mut dyn Write) 
     let before = status(context, machine);
     match before.state {
         State::Running => return Ok(writeln!(out, "{name} is already running.")?),
+        State::Paused => return Err(Failure(format!("{name} is paused. continue lets it go on."))),
         State::Off => {}
         _ => {
             return Err(Failure(format!("{name} is {}.", before.state.name().to_lowercase())));
@@ -443,7 +471,8 @@ fn stop(context: &Context, machine: &Machine, action: &str, out: &mut dyn Write)
     let before = status(context, machine);
     match (before.state, action) {
         (State::Off, _) => return Ok(writeln!(out, "{name} is already off.")?),
-        (State::Running, _) | (_, "force") => {}
+        // A paused machine is let go first, so its guest hears the shutdown.
+        (State::Running | State::Paused, _) | (_, "force") => {}
         _ => {
             let text = format!("{name} is {}. off turns it off now.", before.state.name().to_lowercase());
             return Err(Failure(text));

@@ -85,6 +85,7 @@ pub(crate) fn sections(tab: TabId, area: &DevicesArea, cx: &PageCx, out: &mut Ca
         (CardId::Guest, &area.guest),
         (CardId::Security, &area.security),
         (CardId::Startup, &area.startup),
+        (CardId::Plugins, &area.plugins),
         (CardId::Machine, &area.machine),
     ];
     for (id, vm) in plain {
@@ -210,11 +211,51 @@ fn usb_card(vm: &CardVm<DevicesRow>, cx: &PageCx, explain: &Explain) -> Div {
 fn devices_row(each: &DevicesRow, cx: &PageCx, explain: &Explain) -> Div {
     match each {
         DevicesRow::Switch(vm) => switch_row(cx, vm, explain, |key| act(DevicesAction::Toggle(key))),
-        DevicesRow::Note(vm) => note_row(cx, vm, explain, act),
+        DevicesRow::Note(vm) => {
+            let row = note_row(cx, vm, explain, act);
+            if vm.buttons.iter().any(|b| matches!(b.action, DevicesAction::PluginOn(_)) && !b.enabled) {
+                row.opacity(0.72)
+            } else {
+                row
+            }
+        }
         DevicesRow::Stepper(vm) => stepper_row(vm, cx, explain),
         DevicesRow::Choice(vm) => choice_row(cx, vm, explain, |key, n| act(DevicesAction::Choose(key, n))),
-        DevicesRow::Question(vm) => {
-            question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)))
+        DevicesRow::Question(vm) | DevicesRow::PluginReview { question: vm, .. } => {
+            let extra = if let DevicesRow::PluginReview { license, permissions, .. } = each {
+                let license = match license {
+                    Some(action) => clickable_btn(
+                        "plugin-review-license",
+                        "License",
+                        BtnKind::Secondary,
+                        true,
+                        cx.p,
+                        cx.on(act(action.clone())),
+                    )
+                    .into_any_element(),
+                    None => card_line(cx, "No license included.", false).into_any_element(),
+                };
+                let mut links =
+                    div().w_full().flex().items_center().flex_wrap().gap(px(6.0)).child(card_line(
+                        cx,
+                        "Permission details",
+                        false,
+                    ));
+                for (index, title) in permissions.iter().enumerate() {
+                    links = links.child(clickable_btn(
+                        format!("plugin-permission-{index}"),
+                        &format!("{title}  ›"),
+                        BtnKind::Secondary,
+                        true,
+                        cx.p,
+                        cx.on(act(DevicesAction::PluginPermission(index))),
+                    ));
+                }
+                Some((license, (!permissions.is_empty()).then_some(links)))
+            } else {
+                None
+            };
+            question(cx, vm, act(DevicesAction::Answer(true)), act(DevicesAction::Answer(false)), extra)
         }
         DevicesRow::Field(vm) => field_row(vm, cx, explain),
     }
@@ -398,7 +439,7 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
             launcher_emit(act(DevicesAction::Launcher(launcher_id.clone(), next_in_launcher)), w, cx)
         },
     );
-    div()
+    let row = div()
         .w_full()
         .py(px(8.0))
         .border_t_1()
@@ -423,11 +464,28 @@ fn program_row(vm: &ProgramVm, p: &Palette, emit: &SharedEmit) -> Div {
                 )
                 .child(div().text_size(px(11.5)).text_color(p.subtext).child(vm.subtitle.clone())),
         )
-        .child(open)
-        .child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
-            "In Dock Menu"
-        } else {
-            "In Launcher"
-        }))
-        .child(launcher)
+        .child(open);
+    #[cfg(target_os = "macos")]
+    let row = if let Some((machine, installed)) = vm.mac_shortcut.clone() {
+        let emit = Rc::clone(emit);
+        let id = vm.id.clone();
+        row.child(clickable_btn(
+            SharedString::from(format!("app-mac-{id}")),
+            if installed { "Remove from Mac" } else { "Add to Mac" },
+            BtnKind::Secondary,
+            true,
+            p,
+            move |_, w, cx| {
+                emit(act(DevicesAction::MacShortcut(machine.clone(), id.clone(), !installed)), w, cx)
+            },
+        ))
+    } else {
+        row
+    };
+    row.child(div().text_size(px(11.5)).text_color(p.subtext).child(if cfg!(target_os = "macos") {
+        "In Dock Menu"
+    } else {
+        "In Launcher"
+    }))
+    .child(launcher)
 }

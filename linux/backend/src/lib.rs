@@ -92,6 +92,12 @@ pub trait Backend: Sized {
         Err(BackendError::new("this backend can't place video memory in system memory"))
     }
 
+    /// Whether the core may replace this spill with local memory on a new mapping.
+    /// A backend may already depend on the memory's identity before its first map.
+    fn can_promote_spill(&self, _memory: MemoryId) -> bool {
+        true
+    }
+
     /// How much of the card's own memory is free right now, everyone's use counted, if the backend
     /// can tell. The guest's budget follows it, so a game asks for less when the host is using the
     /// card too.
@@ -134,6 +140,17 @@ pub trait Backend: Sized {
     }
 
     fn release_memory(&mut self, memory: MemoryId);
+
+    /// Moves guest video memory off the card while the VM is paused, within `host_ram_budget` bytes
+    /// of host RAM. Returns the bytes moved off the card, or `0` if left in place. Called only once
+    /// every queue with work on the card has settled.
+    fn release_video_memory(&mut self, _host_ram_budget: u64) -> u64 {
+        0
+    }
+
+    /// Restores placement for video memory moved off the card by [`Self::release_video_memory`],
+    /// before the paused VM continues.
+    fn restore_video_memory(&mut self) {}
 
     /// Copies what the GPU may have written from one block to another, when an allocation moves.
     /// This one may wait a moment, as the guest can't go on until it is done, and nothing else

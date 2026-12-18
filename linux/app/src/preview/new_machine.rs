@@ -111,6 +111,7 @@ fn windows(dialog: &mut Dialog) {
         edition: "Pro".into(),
         windows_disc: true,
         legacy_windows: None,
+        ui_language: None,
     };
     let text = "Installs by itself and starts with GPU-PV. Guesthouse adds its own display driver to Windows, signed \
                 with a certificate made on this machine."
@@ -153,6 +154,7 @@ fn android(dialog: &mut Dialog) {
         edition: String::new(),
         windows_disc: false,
         legacy_windows: None,
+        ui_language: None,
     };
     let described = Described { title: "Android".into(), text, ..Described::default() };
     let plan = Plan {

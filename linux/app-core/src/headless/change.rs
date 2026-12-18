@@ -10,7 +10,7 @@ use crate::failure::{Failure, Result};
 use crate::gpu_identity::{Shown, maker_name, read_state as read_identity, write_state as write_identity};
 use crate::gpu_maker::GpuMaker;
 use crate::limits::{cores_range, ram_field};
-use crate::machine::{Kind, Machine, SCREENS, read_refresh};
+use crate::machine::{Kind, Machine, SCREENS, macos_rates, read_refresh};
 use crate::network::{Forward, Mode, Protocol, read_port};
 use crate::network_settings::{
     add_forward, read_forward, remove_forward, set_bridge, set_dns, set_network, set_only_through,
@@ -26,7 +26,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MUST_BE_OFF: &str = "The VM must be off to change this.";
-const SETTINGS: [&str; 31] = [
+const SETTINGS: [&str; 35] = [
     "cores",
     "ram",
     PROFILE,
@@ -58,6 +58,10 @@ const SETTINGS: [&str; 31] = [
     "backing-files",
     crate::system_drive::SETTING,
     "allow-mcp",
+    "on-close",
+    "pause-on-sleep",
+    "idle-action",
+    "idle-minutes",
 ];
 use guesthouse_remote_view_core::stream_clocks::SETTING as STREAM_CLOCKS;
 const VIRTIO_NET: &str = "virtio-net";
@@ -89,6 +93,18 @@ fn start_snapshots(text: &str) -> Result<u32> {
             Failure(format!("{START_SNAPSHOTS} is off, or how many to keep, from 1 to {most}."))
         }),
     }
+}
+
+fn check_display(context: &Context, machine: &Machine, key: &str) -> Result<()> {
+    if machine.macos() {
+        must_be_off(context, machine)?;
+        if !crate::macos_part::supports_display_modes(&context.paths) {
+            return Err(Failure::new("Changing the display needs a newer macOS part."));
+        }
+    } else if machine.kind != Kind::Windows {
+        return Err(Failure(format!("{key} is only for a Windows machine with GPU-PV or a macOS machine.")));
+    }
+    Ok(())
 }
 
 fn only_for_windows(machine: &Machine, key: &str) -> Result<()> {
@@ -251,6 +267,51 @@ pub(super) fn set(
         "allow-mcp" => {
             machine.allow_mcp = on_or_off(key, value)?;
         }
+        "on-close" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.on_close = crate::pause::OnClose::parse(value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(out, "{}: on-close set to {}.", machine.name, settings.on_close.name())?);
+        }
+        "pause-on-sleep" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.pause_on_sleep = on_or_off(key, value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(
+                out,
+                "{}: pause-on-sleep set to {}.",
+                machine.name,
+                switch(settings.pause_on_sleep)
+            )?);
+        }
+        "idle-action" => {
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_action = crate::pause::IdleAction::parse(value)?;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            if let Some(slot) = status(context, &machine).slot {
+                crate::idle::ensure_watcher(context, &machine, crate::slots::number(slot));
+            }
+            return Ok(writeln!(
+                out,
+                "{}: idle-action set to {}.",
+                machine.name,
+                settings.idle_action.name()
+            )?);
+        }
+        "idle-minutes" => {
+            let minutes = whole_number(key, value)?;
+            if !(crate::pause::MIN_IDLE_MINUTES..=crate::pause::MAX_IDLE_MINUTES).contains(&minutes) {
+                return Err(Failure(format!(
+                    "{key} must be between {} and {}.",
+                    crate::pause::MIN_IDLE_MINUTES,
+                    crate::pause::MAX_IDLE_MINUTES
+                )));
+            }
+            let mut settings = crate::pause::read_settings(context, &machine);
+            settings.idle_minutes = minutes;
+            crate::pause::write_settings(context, &machine, &settings)?;
+            return Ok(writeln!(out, "{}: idle-minutes set to {minutes}.", machine.name)?);
+        }
         "remote-desktop" | "ssh" => {
             let service = if key == "ssh" { Service::Ssh } else { Service::RemoteDesktop };
             let on = on_or_off(key, value)?;
@@ -280,15 +341,32 @@ pub(super) fn set(
             return Ok(());
         }
         "screen" => {
-            only_for_windows(&machine, key)?;
+            check_display(context, &machine, key)?;
             if !SCREENS.contains(&value) {
                 return Err(Failure(format!("The screen size must be one of {}.", SCREENS.join(", "))));
             }
-            value.clone_into(&mut machine.screen);
+            if machine.macos() {
+                machine.set_macos_screen_size(value);
+            } else {
+                value.clone_into(&mut machine.screen);
+            }
         }
         "refresh" => {
-            only_for_windows(&machine, key)?;
-            machine.refresh_hz = read_refresh(value)?;
+            check_display(context, &machine, key)?;
+            let hz = read_refresh(value)?;
+            if machine.macos() {
+                if !macos_rates(&machine.screen).contains(&hz) {
+                    let rates = macos_rates(&machine.screen)
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Failure(format!("Available rates for {} are {rates} Hz.", machine.screen)));
+                }
+                machine.macos_refresh_hz = Some(hz);
+            } else {
+                machine.refresh_hz = hz;
+            }
         }
         "network" => {
             not_for_ubuntu(&machine)?;
@@ -396,7 +474,7 @@ pub(super) fn set(
         }
     }
     machine.save(context)?;
-    if matches!(key, "screen" | "refresh") {
+    if machine.kind == Kind::Windows && matches!(key, "screen" | "refresh") {
         apply_display(context, &machine, out)?;
     }
     said(out, key, value)?;
@@ -491,6 +569,10 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
         };
         line(out, START_SNAPSHOTS, &kept)?;
     }
+    if machine.macos() && crate::macos_part::supports_display_modes(&context.paths) {
+        line(out, "screen", &machine.screen)?;
+        line(out, "refresh", &format!("{} Hz", machine.screen_refresh_hz()))?;
+    }
     if machine.kind == Kind::Windows {
         let cap =
             if machine.vram_gib == 0 { "no cap".to_owned() } else { format!("{} GiB", machine.vram_gib) };
@@ -531,6 +613,11 @@ pub(super) fn show(context: &Context, machine: &Machine, out: &mut dyn Write) ->
     }
     line(out, "start-unjailed", &switch(machine.start_without_jail))?;
     line(out, "allow-mcp", &switch(machine.allow_mcp))?;
+    let pause_settings = crate::pause::read_settings(context, machine);
+    line(out, "on-close", &pause_settings.on_close.name())?;
+    line(out, "pause-on-sleep", &switch(pause_settings.pause_on_sleep))?;
+    line(out, "idle-action", &pause_settings.idle_action.name())?;
+    line(out, "idle-minutes", &pause_settings.idle_minutes)?;
     line(out, "throwaway", &switch(machine.throwaway))?;
     if machine.kind == Kind::Plain {
         line(out, VIRTIO_NET, &switch(machine.virtio_net))?;

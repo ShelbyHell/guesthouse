@@ -29,7 +29,7 @@ fn channel(device: &mut Device<FakeRm>, space: &AddressSpace, engine: Engine) ->
 #[test]
 fn a_move_is_a_deferred_control_naming_the_handle_and_the_new_ring() {
     let (mut device, space) = device();
-    let channel = channel(&mut device, &space, Engine::Graphics);
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
     channel.register_move(&mut device, 0xC1D0_0042, 0xA00_0000, 0x1_0000).unwrap();
     let Some(Call::Control { object, command, params }) = device.rm.calls.last() else {
         panic!("no control was sent");
@@ -51,7 +51,7 @@ fn a_move_is_a_deferred_control_naming_the_handle_and_the_new_ring() {
 #[test]
 fn a_copy_channel_has_no_move_to_offer() {
     let (mut device, space) = device();
-    let channel = channel(&mut device, &space, Engine::Copy);
+    let mut channel = channel(&mut device, &space, Engine::Copy);
     assert!(channel.register_move(&mut device, 1, 0xA00_0000, 0x1_0000).is_err());
 }
 
@@ -107,6 +107,22 @@ fn a_late_pool_runs_once_ahead_of_the_next_submission_and_leaves_the_prelude_alo
     assert!(words.ends_with(&l2_invalidate_words()), "the late pool still drops the L2");
     channel.entry_ahead_placed();
     assert_eq!(channel.entry_ahead(), invalidate);
+    channel.close(&mut device, &space).unwrap();
+}
+
+#[test]
+fn a_shorter_pool_still_has_the_same_bytes_per_unit() {
+    let (mut device, space) = device();
+    device.shader_slots = Some(99);
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
+    channel.add_late_local_memory(&mut device, &space, 0x5000_0000, WINDOW).unwrap();
+    let ahead = RingEntry::parse(channel.entry_ahead().to_le_bytes());
+    let words = channel.area().load_words((ahead.address - AREA_ADDRESS) as usize, ahead.length as usize);
+    let size = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_SIZE, 2), 0, 128 << 10];
+    assert!(words.windows(3).any(|three| three == size));
+    let units = [increasing(COMPUTE_SUBCHANNEL, SET_LOCAL_MEMORY_UNITS, 1), 112];
+    assert!(words.windows(2).any(|two| two == units));
+    assert_eq!(channel.local_memory.unwrap().2, 14 << 20);
     channel.close(&mut device, &space).unwrap();
 }
 
@@ -168,6 +184,29 @@ fn a_closed_channel_gives_its_local_memory_back() {
         calls.iter().any(|call| matches!(call, Call::Free { handle, .. } if *handle == pool)),
         "and freed"
     );
+}
+
+#[test]
+fn a_pool_rounded_up_by_rm_stays_inside_its_reserved_range() {
+    let (mut device, space) = device();
+    let mut channel = channel(&mut device, &space, Engine::Graphics);
+    device.track_card_usage();
+    let free = 4 * LOCAL_MEMORY_BYTES;
+    assert_eq!(device.estimated_free(free), free);
+    device.rm.round_memory_to = 2 * LOCAL_MEMORY_BYTES;
+    let address = 0x5000_0000;
+    channel.add_local_memory(&mut device, &space, address, WINDOW).unwrap();
+    let (pool, _, _) = channel.local_memory.unwrap();
+    assert_eq!(device.estimated_free(free), free - 2 * LOCAL_MEMORY_BYTES);
+    assert!(device.rm.calls.iter().any(|call| {
+        matches!(call, Call::MapDma(map) if map.address == address && map.length == LOCAL_MEMORY_BYTES)
+    }));
+    channel.close(&mut device, &space).unwrap();
+    assert_eq!(device.estimated_free(free), free);
+    assert!(device.rm.calls.iter().any(|call| {
+        matches!(call, Call::UnmapDma { memory, length, .. } if *memory == pool && *length == LOCAL_MEMORY_BYTES)
+    }));
+    assert!(device.rm.calls.iter().any(|call| matches!(call, Call::Free { handle, .. } if *handle == pool)));
 }
 
 #[test]

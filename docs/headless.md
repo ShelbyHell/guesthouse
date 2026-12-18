@@ -50,6 +50,22 @@ guesthouse-vm setup [--driver PATH] [--card PCI]
 
 NAME is a machine's id, or its name in any case. If a name fits two machines, it lists them, and the id picks one.
 
+## Plugins
+
+On Linux, install a ZIP or a folder for this account, then review its permissions separately on each machine. The [plugin guide](plugins.md) covers package layout and the v1 link.
+
+```text
+guesthouse-vm plugins list [MACHINE] [--json]
+guesthouse-vm plugins install ZIP_OR_FOLDER
+guesthouse-vm plugins enable MACHINE ID [--yes --sha256 HASH]
+guesthouse-vm plugins set MACHINE ID KEY VALUE
+guesthouse-vm plugins logs MACHINE ID
+guesthouse-vm plugins disable MACHINE ID
+guesthouse-vm plugins remove ID [--yes]
+```
+
+Run `enable` first without confirmation. After reviewing the permissions, repeat with `--yes --sha256 HASH` using the digest printed by Guesthouse. It covers the unpacked files, including private dependencies. Replacing any file requires a fresh review. Disabling applies to one machine. Removing a package affects every machine using this account's copy.
+
 ## Starting and stopping
 
 - `list` has a line for each machine: its name, id, kind and what it's doing.
@@ -57,6 +73,20 @@ NAME is a machine's id, or its name in any case. If a name fits two machines, it
 - `stop` asks the guest to shut down and waits. If the guest doesn't shut down in time, the VM is turned off and it says so. `off` is Force Off: the power is cut and the guest gets no chance to save anything.
 - A Windows machine with `auto-snapshot` on takes a snapshot first at a start when a change that can leave Windows unable to come up is due, as the app's Start does. See [A snapshot before a risky start](#a-snapshot-before-a-risky-start).
 - `log` says where the log is and shows the end of it. The log is one file for every machine, so the lines aren't sorted by machine.
+
+## Pausing a machine
+
+```
+guesthouse-vm pause NAME
+guesthouse-vm continue NAME
+```
+
+- `pause` holds a running machine where it is: its processors stop, and its memory, QEMU and its GPU's daemon stay as they are, so it takes no time to go on. It is listed as Paused. A second `pause` changes nothing. A machine being installed isn't paused, and nor is one on an NVIDIA or Intel card, as pause has only been tried on AMD's so far. A machine with no GPU and a macOS machine can be paused.
+- A Windows machine's GPU daemon is told it is paused once QEMU holds the guest, so none of the time limits on the guest's GPU work runs out however long it stays paused. On AMD cards, once work already on the card finishes, the daemon moves the guest's video memory into host RAM when enough host RAM is available, and restores its card placement on continue. If the daemon does not answer, the pause fails and the machine runs on, as a guest held with its limits running would have its GPU work stopped.
+- `continue` lets it go on. A Windows machine's GPU daemon is told first; if it does not answer, the machine goes on all the same and `continue` says so in a note, and the app, while it is open, tells the daemon again once it answers. The guest's clock is behind by as long as it was paused, so Guesthouse sets a Windows guest's clock through its agent; if that fails, the machine runs all the same and `continue` says so in a note. Other guests set theirs with their own time service.
+- While a machine is paused, `stop` continues it first so the guest hears the shutdown, and `off` cuts the power as it is. What needs the guest to answer, such as `idle`, `windows`, `app`, `recipe` or a snapshot, says the machine is paused rather than wait.
+- The app leaves a machine paused this way alone. One that QEMU holds for another reason is resumed by the app, as before. A paused machine that was let go some other way, such as `cont` sent to QEMU's monitor by hand, is brought back in line by both the app and `guesthouse-vm`.
+- Per-machine pause triggers can be set with `guesthouse-vm set NAME on-close default|keep|pause|shutdown`, `pause-on-sleep on|off` (holds a systemd-logind delay lock while the app is open), `idle-action off|pause|shutdown` (off by default; runs a detached watcher that outlives the app and never forces a shut down), and `idle-minutes 5..1440`.
 
 ## Reading how busy a machine is
 
@@ -148,8 +178,8 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `dlss` | on or off: whether Guesthouse's NVAPI wrapper, which DLSS needs, is in System32 in place of NVIDIA's. Off for a game whose anti-cheat refuses the unsigned wrapper | Windows on an NVIDIA card |
 | `start-unjailed` | on or off: on lets a machine start unjailed where the kernel can't jail it, as "Start without a jail" does in the app. Where it can, the machine is jailed either way | all |
 | `throwaway` | on or off: on makes the machine start clean every time, from its disk as it is now, as Throwaway does in the app. [Copies](copies.md) says what goes and what stays. Only while it's off and installed | all |
-| `screen` | 1920x1080, 2560x1440 or 3840x2160 | Windows |
-| `refresh` | Hz | Windows |
+| `screen` | 1920x1080, 2560x1440 or 3840x2160 | Windows or a powered-off [macOS machine](macos.md#screen-size-and-refresh-rate) with a compatible part |
+| `refresh` | 30 to 360 Hz on Windows, [presets by screen size on macOS](macos.md#screen-size-and-refresh-rate) | Windows or a powered-off macOS machine with a compatible part |
 | `network` | nat, none or bridged | not Ubuntu |
 | `passt` | on or off, with NAT | not Ubuntu |
 | `virtio-net` | on or off: on makes the machine's network card a virtio one in place of the Intel e1000e, in the same slot. It's faster and costs the host less, and the guest needs the driver, which every Linux has. Only while it's off | plain |
@@ -168,7 +198,7 @@ A Windows machine gets Remote Desktop and no SSH, as the dialog starts it. `--re
 | `backing-files` | the files a disk built by hand on another file is built on, nearest first, with a colon between them, or `none`. See [A disk built on another file](#a-disk-built-on-another-file) | all |
 | `system-drive` | a whole drive of this PC for Windows to start from in place of the disk image, by its name under `/dev/disk/by-id` or a path to the drive's device, or `none`. See [Starting from a drive of this PC](#starting-from-a-drive-of-this-pc) | Windows |
 
-These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen`, `refresh`, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, the clipboard, USB devices and snapshots.
+These are the settings pages' own checks, and a running machine refuses what the page greys out, which is all of them except `screen` and `refresh` on Windows, `window-speed`, `dlss`, `remote-desktop`, `ssh`, `app-windows`, `remote-view`, `stream-clocks` and `vendor-id`. `app-windows` can be changed at any time, and a running machine has it from its next start. The first two take effect at once if Windows is up on the display driver, as they do in the app, and `window-speed` and `dlss` at the next start. `remote-desktop` and `ssh` reach Windows at once if it's running, and `set` waits for that and says how it went. Otherwise they reach it at the next start, or at the install of a machine that hasn't been installed yet. Everything else in a machine's settings is still the app's, such as HDR, core pinning, the clipboard, USB devices and snapshots.
 
 `auto-snapshot` can be changed at any time, and it counts from the next start. A machine that was never told is off, and `show` says which. A throwaway takes none, whatever it says, and `show` says so.
 

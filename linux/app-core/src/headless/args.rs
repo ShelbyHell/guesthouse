@@ -29,6 +29,7 @@ const NEW_OPTIONS: [&str; 17] = [
     "--play",
 ];
 const SETUP_OPTIONS: [&str; 2] = ["--driver", "--card"];
+const SHA256: &str = "--sha256";
 const DISK_FOLDER: &str = "--folder";
 const DELETE: &str = "--delete";
 const MINUTES: &str = "--minutes";
@@ -81,6 +82,19 @@ pub(super) enum DiskChange<'a> {
     Remove { path: &'a str, delete: bool },
 }
 
+/// `plugins`: what is on this PC's shelf, and a plugin on a machine. `plugin` is a plugin's id. `yes`
+/// on Enable is the SHA-256 of the plugin's folder the user said yes to, which `--yes` goes with.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PluginsChange<'a> {
+    List { machine: Option<&'a str>, json: bool },
+    Install { folder: &'a str },
+    Enable { machine: &'a str, plugin: &'a str, yes: Option<&'a str> },
+    Disable { machine: &'a str, plugin: &'a str },
+    Set { machine: &'a str, plugin: &'a str, key: &'a str, value: &'a str },
+    Remove { plugin: &'a str, yes: bool },
+    Logs { machine: &'a str, plugin: &'a str },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Command<'a> {
     Help,
@@ -117,6 +131,9 @@ pub(super) enum Command<'a> {
         wait: bool,
     },
     Stop(&'a str),
+    /// Only where pause is turned on: see `crate::pause`.
+    Pause(&'a str),
+    Continue(&'a str),
     RefreshClean(&'a str),
     Off(&'a str),
     Log(&'a str),
@@ -137,6 +154,7 @@ pub(super) enum Command<'a> {
         start_menu: bool,
     },
     /// The Start menu's programs of a running Windows guest.
+    Plugins(PluginsChange<'a>),
     Apps(&'a str),
     /// The launcher entries of a machine. `program` is what `add` and `remove` are given.
     Launcher {
@@ -288,13 +306,15 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
                 ))),
             }
         }
-        "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" => {
+        "status" | "show" | "stop" | "off" | "log" | "command" | "refresh-clean" | "pause" | "continue" => {
             let split = Split::new(command, rest, &[], &[])?;
             let name = split.exactly(command, machine, 1)?[0];
             Ok(match command {
                 "status" => Command::Status(name),
                 "show" => Command::Show(name),
                 "stop" => Command::Stop(name),
+                "pause" => Command::Pause(name),
+                "continue" => Command::Continue(name),
                 "off" => Command::Off(name),
                 "command" => Command::Standalone(name),
                 "refresh-clean" => Command::RefreshClean(name),
@@ -466,6 +486,7 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
             };
             Ok(Command::Forward { name, change })
         }
+        "plugins" => parse_plugins(rest),
         "disk" => parse_disk(rest),
         "setup" => {
             let split = Split::new(command, rest, &SETUP_OPTIONS, &[])?;
@@ -474,6 +495,38 @@ pub(super) fn parse(arguments: &[String]) -> std::result::Result<Command<'_>, Pr
         }
         other => Err(mistake(format!("there is no command called {other}."))),
     }
+}
+
+fn parse_plugins(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {
+    let split = Split::new("plugins", rest, &[SHA256], &[JSON, YES])?;
+    let (json, yes, sha256) = (split.has(JSON), split.has(YES), split.value(SHA256));
+    if yes != sha256.is_some() && split.words.first() == Some(&"enable") {
+        return Err(mistake(
+            "plugins enable takes --yes with --sha256 HASH, the SHA-256 it said with what the plugin asks for.",
+        ));
+    }
+    if sha256.is_some() && split.words.first() != Some(&"enable") {
+        return Err(mistake("plugins has --sha256 only for enable."));
+    }
+    let change = match *split.words.as_slice() {
+        ["list"] if !yes => PluginsChange::List { machine: None, json },
+        ["list", machine] if !yes => PluginsChange::List { machine: Some(machine), json },
+        ["install", folder] if !json && !yes => PluginsChange::Install { folder },
+        ["enable", machine, plugin] if !json => PluginsChange::Enable { machine, plugin, yes: sha256 },
+        ["disable", machine, plugin] if !json && !yes => PluginsChange::Disable { machine, plugin },
+        ["set", machine, plugin, key, value] if !json && !yes => {
+            PluginsChange::Set { machine, plugin, key, value }
+        }
+        ["remove", plugin] if !json => PluginsChange::Remove { plugin, yes },
+        ["logs", machine, plugin] if !json && !yes => PluginsChange::Logs { machine, plugin },
+        _ => {
+            return Err(mistake(
+                "plugins needs list [MACHINE] [--json], install ZIP_OR_FOLDER, enable MACHINE PLUGIN [--yes --sha256 HASH], disable \
+                 MACHINE PLUGIN, set MACHINE PLUGIN KEY VALUE, remove PLUGIN [--yes], or logs MACHINE PLUGIN.",
+            ));
+        }
+    };
+    Ok(Command::Plugins(change))
 }
 
 fn parse_disk(rest: &[String]) -> std::result::Result<Command<'_>, Problem> {

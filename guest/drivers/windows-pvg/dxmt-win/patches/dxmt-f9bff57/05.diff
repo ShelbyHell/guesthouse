@@ -1,0 +1,664 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+diff --git a/src/airconv/nt/dxil_wave_ext.cpp b/src/airconv/nt/dxil_wave_ext.cpp
+new file mode 100644
+index 0000000..ce2f5b5
+--- /dev/null
++++ b/src/airconv/nt/dxil_wave_ext.cpp
+@@ -0,0 +1,298 @@
++/*
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++// Wave operations Metal's SIMD-group functions do not have directly:
++//   - 64-bit values in WaveActiveOp/WavePrefixOp/WaveActiveBit/WaveReadLaneFirst/WaveReadLaneAt/
++//     WaveActiveAllEqual (Metal's simd functions stop at 32 bits);
++//   - WaveMatch, WaveMultiPrefix{Sum,Product,And,Or,Xor} and WaveMultiPrefixCountBits (SM 6.5);
++//   - IsHelperLane (SM 6.6).
++// Most are built from a loop over the active lanes: the active mask is the same in every active
++// lane, so the loop is uniform; each step reads one lane's value with simd_shuffle (64-bit values
++// as two 32-bit halves). A SIMD group has 32 lanes on host GPUs; masks use the low 32 bits.
++
++#include "dxil_constants.hpp"
++#include "dxil_converter_base.hpp"
++#include "../dxbc_converter.hpp"
++
++#include "llvm/IR/Constants.h"
++
++using namespace llvm;
++using llvm::air::AIRBuilder;
++
++namespace dxmt::dxil {
++
++std::optional<uint32_t> asU32(Value *value);
++
++namespace {
++// DXIL WaveOpKind / WaveBitOpKind / WaveMultiPrefixOpKind
++enum WaveOp : uint32_t { kSum = 0, kProduct = 1, kMin = 2, kMax = 3 };
++enum WaveBitOp : uint32_t { kAnd = 0, kOr = 1, kXor = 2 };
++enum MultiPrefixOp : uint32_t { kMPSum = 0, kMPAnd = 1, kMPOr = 2, kMPXor = 3, kMPProduct = 4 };
++} // namespace
++
++// whether two i32 vectors are equal, compared word by word as scalars (an <N x i1> compare,
++// or llvm.vector.reduce.and over one, crashes the Metal compiler next to other wave code)
++Value *
++Converter::WordsEqual(Value *A, Value *B) {
++  auto *Ty = cast<FixedVectorType>(A->getType());
++  Value *All = ir.getTrue();
++  for (unsigned i = 0; i < Ty->getNumElements(); i++)
++    All = ir.CreateAnd(All, ir.CreateICmpEQ(ir.CreateExtractElement(A, i), ir.CreateExtractElement(B, i)));
++  return All;
++}
++
++Value *
++Converter::WaveLaneIndex() {
++  return air.CreateGetBuiltinID("get_thread_index_in_simdgroup");
++}
++
++// the value of `V` in lane `Lane` (i32), any type simd_shuffle takes after 64-bit and i1 values are
++// split into 32-bit words
++Value *
++Converter::WaveShuffle(Value *V, Value *Lane) {
++  auto *Ty = V->getType();
++  auto *Lane16 = ir.CreateTrunc(Lane, ir.getInt16Ty());
++  if (Ty->isIntegerTy(1))
++    return ir.CreateTrunc(air.CreateShuffle(ir.CreateZExt(V, ir.getInt32Ty()), Lane16), ir.getInt1Ty());
++  if (Ty->getScalarType()->isIntegerTy(64) || Ty->getScalarType()->isDoubleTy()) {
++    unsigned N = Ty->isVectorTy() ? cast<FixedVectorType>(Ty)->getNumElements() : 1;
++    auto *Words = FixedVectorType::get(ir.getInt32Ty(), N * 2);
++    return ir.CreateBitCast(air.CreateShuffle(ir.CreateBitCast(V, Words), Lane16), Ty);
++  }
++  return air.CreateShuffle(V, Lane16);
++}
++
++// Folds `Step(acc, lane)` over the active lanes, in increasing order: a loop over all 32 lanes
++// with a fixed trip count, the step's result kept only for active lanes. Whether lane L is active
++// is ballot(self == L) != 0. (Two shapes crash the Metal compiler: a loop driven by the lowest set
++// bit of the active mask feeding a scalar simd_shuffle, and an active mask from ballot(true) next
++// to a simd_all: "cannot select ... llvm.agx2.simd.ballot".)
++Value *
++Converter::WaveFoldLanes(Value *Init, function_ref<Value *(Value *Acc, Value *Lane)> Step) {
++  auto *Fn = ir.GetInsertBlock()->getParent();
++  auto *Pre = ir.GetInsertBlock();
++  auto *Self = WaveLaneIndex();
++  auto *Body = BasicBlock::Create(air.getContext(), "wave_lane", Fn);
++  auto *Exit = BasicBlock::Create(air.getContext(), "wave_lanes_done", Fn);
++  ir.CreateBr(Body);
++  ir.SetInsertPoint(Body);
++  auto *Lane = ir.CreatePHI(ir.getInt32Ty(), 2);
++  auto *Acc = ir.CreatePHI(Init->getType(), 2);
++  Lane->addIncoming(ir.getInt32(0), Pre);
++  Acc->addIncoming(Init, Pre);
++  auto *Stepped = Step(Acc, Lane);
++  auto *Active = ir.CreateICmpNE(air.CreateSIMDBallot(ir.CreateICmpEQ(Self, Lane)), ir.getInt64(0));
++  auto *Next = ir.CreateSelect(Active, Stepped, Acc);
++  auto *NextLane = ir.CreateAdd(Lane, ir.getInt32(1));
++  auto *BodyEnd = ir.GetInsertBlock();
++  Lane->addIncoming(NextLane, BodyEnd);
++  Acc->addIncoming(Next, BodyEnd);
++  ir.CreateCondBr(ir.CreateICmpEQ(NextLane, ir.getInt32(32)), Exit, Body);
++  ir.SetInsertPoint(Exit);
++  return Next;
++}
++
++Value *
++Converter::WaveCombine(uint32_t Op, bool Bitwise, bool Signed, Value *A, Value *B) {
++  bool Float = A->getType()->isFPOrFPVectorTy();
++  if (Bitwise) {
++    switch (Op) {
++    case kAnd:
++      return ir.CreateAnd(A, B);
++    case kOr:
++      return ir.CreateOr(A, B);
++    default:
++      return ir.CreateXor(A, B);
++    }
++  }
++  switch (Op) {
++  case kSum:
++    return Float ? ir.CreateFAdd(A, B) : ir.CreateAdd(A, B);
++  case kProduct:
++    return Float ? ir.CreateFMul(A, B) : ir.CreateMul(A, B);
++  case kMin:
++    return ir.CreateSelect(
++        Float ? ir.CreateFCmpOLT(A, B) : Signed ? ir.CreateICmpSLT(A, B) : ir.CreateICmpULT(A, B), A, B
++    );
++  default:
++    return ir.CreateSelect(
++        Float ? ir.CreateFCmpOGT(A, B) : Signed ? ir.CreateICmpSGT(A, B) : ir.CreateICmpUGT(A, B), A, B
++    );
++  }
++}
++
++Value *
++Converter::WaveIdentity(uint32_t Op, bool Bitwise, bool Signed, Type *Ty) {
++  if (Bitwise)
++    return Op == kAnd ? Constant::getAllOnesValue(Ty) : Constant::getNullValue(Ty);
++  bool Float = Ty->isFPOrFPVectorTy();
++  unsigned Bits = Ty->getScalarSizeInBits();
++  switch (Op) {
++  case kProduct:
++    return Float ? ConstantFP::get(Ty, 1.0) : ConstantInt::get(Ty, 1);
++  case kMin:
++    return Float    ? ConstantFP::getInfinity(Ty, false)
++           : Signed ? ConstantInt::get(Ty, APInt::getSignedMaxValue(Bits))
++                    : Constant::getAllOnesValue(Ty);
++  case kMax:
++    return Float    ? ConstantFP::getInfinity(Ty, true)
++           : Signed ? ConstantInt::get(Ty, APInt::getSignedMinValue(Bits))
++                    : Constant::getNullValue(Ty);
++  default: // sum
++    return Constant::getNullValue(Ty);
++  }
++}
++
++// WaveActiveOp/WavePrefixOp on values Metal's simd functions do not take (64-bit): a fold from
++// the operation's identity over the active lanes (below this one, for a prefix)
++Value *
++Converter::WaveReduceByLanes(uint32_t Op, bool Bitwise, bool Signed, bool Prefix, Value *V) {
++  auto *Self = WaveLaneIndex();
++  return WaveFoldLanes(WaveIdentity(Op, Bitwise, Signed, V->getType()), [&](Value *Acc, Value *Lane) -> Value * {
++    auto *Combined = WaveCombine(Op, Bitwise, Signed, Acc, WaveShuffle(V, Lane));
++    return Prefix ? ir.CreateSelect(ir.CreateICmpULT(Lane, Self), Combined, Acc) : Combined;
++  });
++}
++
++llvm::Expected<Value *>
++Converter::EmitWave64(const CallInst &Call, uint32_t OpId) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto *Ty = (*V)->getType();
++  auto *Words = FixedVectorType::get(ir.getInt32Ty(), Ty->getPrimitiveSizeInBits() / 32);
++  switch (OpId) {
++  case kOpWaveReadLaneFirst:
++    return ir.CreateBitCast(air.CreateSIMDBroadcastFirst(ir.CreateBitCast(*V, Words)), Ty);
++  case kOpWaveReadLaneAt: {
++    auto Lane = Get(Call.getArgOperand(2));
++    if (!Lane)
++      return Lane.takeError();
++    return WaveShuffle(*V, *Lane);
++  }
++  case kOpWaveActiveAllEqual: {
++    auto *Bits = ir.CreateBitCast(*V, Words);
++    auto *Same = WordsEqual(Bits, air.CreateSIMDBroadcastFirst(Bits));
++    return ir.CreateICmpEQ(air.CreateSIMDBallot(Same), air.CreateSIMDBallot(ir.getTrue()));
++  }
++  case kOpWaveActiveBit: {
++    auto Op = asU32(Call.getArgOperand(2));
++    if (!Op || *Op > 2)
++      return unsupported("dxil: invalid waveActiveBit op");
++    // bitwise operations work word by word
++    auto *R = air.CreateSIMDOp((AIRBuilder::SIMDOp)(AIRBuilder::simd_and + *Op), ir.CreateBitCast(*V, Words), false);
++    return ir.CreateBitCast(R, Ty);
++  }
++  default: { // kOpWaveActiveOp, kOpWavePrefixOp
++    auto Op = asU32(Call.getArgOperand(2));
++    auto Sign = asU32(Call.getArgOperand(3));
++    if (!Op || *Op > 3 || !Sign)
++      return unsupported("dxil: invalid 64-bit wave op");
++    return WaveReduceByLanes(*Op, false, !*Sign, OpId == kOpWavePrefixOp, *V);
++  }
++  }
++}
++
++// WaveMatch: for each lane, the mask of active lanes whose value equals its own (as bits).
++// Each round takes the lowest lane not yet matched, and every lane equal to it learns the mask.
++llvm::Expected<Value *>
++Converter::EmitWaveMatch(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto *Ty = (*V)->getType();
++  unsigned Bits = Ty->getPrimitiveSizeInBits();
++  Value *Key = *V;
++  if (Ty->isIntegerTy(1))
++    Key = ir.CreateZExt(Key, ir.getInt32Ty());
++  else if (Bits < 32)
++    Key = ir.CreateZExt(ir.CreateBitCast(Key, ir.getIntNTy(Bits)), ir.getInt32Ty());
++  else if (Bits == 32) // a scalar: Metal's compiler crashes on a one-element vector shuffle
++    Key = ir.CreateBitCast(Key, ir.getInt32Ty());
++  else
++    Key = ir.CreateBitCast(Key, FixedVectorType::get(ir.getInt32Ty(), Bits / 32));
++  auto *Matched = WaveFoldLanes(ir.getInt32(0), [&](Value *Acc, Value *Lane) -> Value * {
++    // lanes already matched skip ahead: the fold visits every active lane, but a lane's mask is
++    // written only in the round of the lowest lane of its value
++    auto *Leader = WaveShuffle(Key, Lane);
++    auto *Equal = Key->getType()->isVectorTy() ? WordsEqual(Key, Leader)
++                                               : ir.CreateICmpEQ(Key, Leader);
++    auto *Mask = ir.CreateTrunc(air.CreateSIMDBallot(Equal), ir.getInt32Ty());
++    return ir.CreateSelect(ir.CreateAnd(Equal, ir.CreateICmpEQ(Acc, ir.getInt32(0))), Mask, Acc);
++  });
++  Value *Result = UndefValue::get(MapType(Call.getType()));
++  Result = ir.CreateInsertValue(Result, Matched, 0);
++  for (unsigned i = 1; i < 4; i++)
++    Result = ir.CreateInsertValue(Result, ir.getInt32(0), i);
++  return Result;
++}
++
++// WaveMultiPrefixOp: the exclusive prefix over the lanes below this one that are in its mask
++llvm::Expected<Value *>
++Converter::EmitWaveMultiPrefix(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto Mask = Get(Call.getArgOperand(2));
++  if (!Mask)
++    return Mask.takeError();
++  auto Op = asU32(Call.getArgOperand(6));
++  auto Sign = asU32(Call.getArgOperand(7));
++  if (!Op || !Sign || *Op > 4)
++    return unsupported("dxil: invalid waveMultiPrefixOp");
++  bool Bitwise = *Op == kMPAnd || *Op == kMPOr || *Op == kMPXor;
++  uint32_t Kind = *Op == kMPSum       ? (uint32_t)kSum
++                  : *Op == kMPProduct ? (uint32_t)kProduct
++                  : *Op == kMPAnd     ? (uint32_t)kAnd
++                  : *Op == kMPOr      ? (uint32_t)kOr
++                                      : (uint32_t)kXor;
++  auto *Self = WaveLaneIndex();
++  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt32(1), Self), ir.getInt32(1));
++  auto *Wanted = ir.CreateAnd(*Mask, Below);
++  return WaveFoldLanes(WaveIdentity(Kind, Bitwise, !*Sign, (*V)->getType()), [&](Value *Acc, Value *Lane) -> Value * {
++    auto *LaneValue = WaveShuffle(*V, Lane);
++    auto *In = ir.CreateICmpNE(ir.CreateAnd(Wanted, ir.CreateShl(ir.getInt32(1), Lane)), ir.getInt32(0));
++    return ir.CreateSelect(In, WaveCombine(Kind, Bitwise, !*Sign, Acc, LaneValue), Acc);
++  });
++}
++
++// WaveMultiPrefixCountBits: lanes below this one, in its mask, whose value is true
++llvm::Expected<Value *>
++Converter::EmitWaveMultiPrefixBitCount(const CallInst &Call) {
++  auto V = Get(Call.getArgOperand(1));
++  if (!V)
++    return V.takeError();
++  auto Mask = Get(Call.getArgOperand(2));
++  if (!Mask)
++    return Mask.takeError();
++  auto *Self = WaveLaneIndex();
++  auto *Below = ir.CreateSub(ir.CreateShl(ir.getInt32(1), Self), ir.getInt32(1));
++  auto *Ballot = ir.CreateTrunc(air.CreateSIMDBallot(*V), ir.getInt32Ty());
++  return air.CreateIntUnOp(AIRBuilder::popcount, ir.CreateAnd(ir.CreateAnd(Ballot, *Mask), Below));
++}
++
++// IsHelperLane: helper invocations exist only in pixel shaders
++llvm::Expected<Value *>
++Converter::EmitIsHelperLane() {
++  if (ctx.shader_type != microsoft::D3D10_SB_PIXEL_SHADER)
++    return ir.getFalse();
++  auto Fn = air.getModule()->getOrInsertFunction(
++      "air.simd_is_helper_thread", FunctionType::get(ir.getInt1Ty(), {}, false)
++  );
++  return ir.CreateCall(Fn, {});
++}
++
++} // namespace dxmt::dxil
+diff --git a/src/d3d11/d3d11.def b/src/d3d11/d3d11.def
+index b79deb7..d4422ad 100644
+--- a/src/d3d11/d3d11.def
++++ b/src/d3d11/d3d11.def
+@@ -1,4 +1,4 @@
+-LIBRARY D3D11.DLL
++LIBRARY ruxnd3d11.dll
+ EXPORTS  
+     D3D11CoreCreateDevice @18
+     D3D11CreateDevice @22
+diff --git a/src/d3d11/d3d11_32.def b/src/d3d11/d3d11_32.def
+new file mode 100644
+index 0000000..bda67f6
+--- /dev/null
++++ b/src/d3d11/d3d11_32.def
+@@ -0,0 +1,6 @@
++LIBRARY ruxnd3d11_32.dll
++EXPORTS  
++    D3D11CoreCreateDevice @18
++    D3D11CreateDevice @22
++    D3D11CreateDeviceAndSwapChain @23
++    D3D11On12CreateDevice @24
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index c354db3..237a266 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -98,7 +98,7 @@ public:
+         flags.set(BufferAllocationFlag::GpuManaged);
+     } else {
+       flags.set(BufferAllocationFlag::SuballocateFromOnePage);
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+       flags.set(BufferAllocationFlag::CpuPlaced);
+ #endif
+     }
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d2ef5d4..5c0a453 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -3826,6 +3826,9 @@ public:
+     }
+     if (SrcBox.right <= SrcBox.left)
+       return;
++    // A buffer's box is empty too when its rows or slices are.
++    if (pSrcBox && (SrcBox.bottom <= SrcBox.top || SrcBox.back <= SrcBox.front))
++      return;
+     if (auto staging_dst = GetStagingResource(pDstResource, DstSubresource)) {
+       if (auto staging_src = GetStagingResource(pSrcResource, SrcSubresource)) {
+         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index f0a61f7..edad80c 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -347,8 +347,12 @@ public:
+ #ifdef DXMT_NO_PRIVATE_API
+       ERR("OutputMerger LogicOp is not supported");
+ #else
+-      info->logic_operation_enabled = true;
+-      info->logic_operation = kLogicOpMap[desc_.RenderTarget[0].LogicOp];
++      // D3D11 negotiates blend states before connecting. Keep the legacy
++      // copy behaviour on hosts that cannot consume a logic pipeline.
++      if (RuxnKosmHasLogicOp()) {
++        info->logic_operation_enabled = true;
++        info->logic_operation = kLogicOpMap[desc_.RenderTarget[0].LogicOp];
++      }
+ #endif
+     }
+     info->alpha_to_coverage_enabled = desc_.AlphaToCoverageEnable;
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 0647de1..3d2925c 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -27,6 +27,10 @@
+ #include "d3d11_resource.hpp"
+ #include "util_win32_compat.h"
+ 
++#ifdef DXMT_PVG
++extern "C" __declspec(dllimport) int __stdcall RuxnSurfaceTakeImported(void);
++#endif
++
+ namespace dxmt {
+ 
+ #pragma region DeviceTexture
+@@ -375,6 +379,12 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+ 
+   auto initialize = [&](Rc<TextureAllocation> &&allocation) {
+     texture->rename(std::move(allocation));
++#ifdef DXMT_PVG
++    // A texture over a surface imported from another process holds that
++    // process's pixels: it is not cleared (wm_surface.c).
++    if (!pInitialData && RuxnSurfaceTakeImported())
++      return;
++#endif
+     if (!pInitialData) {
+       for (auto sub : EnumerateSubresources(finalDesc)) {
+         initializer.initWithZero(texture.ptr(), texture->current(), sub.ArraySlice, sub.MipLevel);
+diff --git a/src/d3d11/d3d11_texture_dynamic.cpp b/src/d3d11/d3d11_texture_dynamic.cpp
+index 12479e8..bfbda8b 100644
+--- a/src/d3d11/d3d11_texture_dynamic.cpp
++++ b/src/d3d11/d3d11_texture_dynamic.cpp
+@@ -130,7 +130,7 @@ HRESULT CreateDynamicTextureInternal(MTLD3D11Device *pDevice,
+     }
+     Flags<BufferAllocationFlag> buffer_flags;
+     buffer_flags.set(BufferAllocationFlag::CpuWriteCombined, BufferAllocationFlag::SuballocateFromOnePage);
+-#ifdef __i386__
++#if defined(__i386__) && !defined(DXMT_PVG)
+     buffer_flags.set(BufferAllocationFlag::CpuPlaced);
+ #endif
+     Subresource subresource;
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index 4723852..e648683 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -42,7 +42,14 @@ d3d10_src = [
+ d3d11_ld_args      = ['-L' + windows_native_install_dir] # a nice trick to force relink
+ d3d11_link_depends = []
+ 
+-d3d11_dll = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
++# Under our own name inside the user-mode driver, beside Windows' d3d11.dll.
++d3d11_name = 'd3d11'
++d3d11_def = 'd3d11.def'
++if pvg_winemetal != ''
++  d3d11_name = cpu_family == 'x86' ? 'ruxnd3d11_32' : 'ruxnd3d11'
++  d3d11_def = cpu_family == 'x86' ? 'd3d11_32.def' : 'd3d11.def'
++endif
++d3d11_dll = shared_library(d3d11_name, d3d11_src, d3d10_src, d3d11_res,
+   name_prefix         : '',
+   dependencies        : [ 
+     dxgi_dep, 
+@@ -54,7 +61,7 @@ d3d11_dll = shared_library('d3d11', d3d11_src, d3d10_src, d3d11_res,
+   include_directories : [ dxmt_include_path ],
+   install             : true,
+   install_dir         : windows_native_install_dir,
+-  vs_module_defs      : 'd3d11.def',
++  vs_module_defs      : d3d11_def,
+   link_args           : d3d11_ld_args,
+   link_depends        : [ d3d11_link_depends ],
+ )
+diff --git a/src/d3d12/d3d12.def b/src/d3d12/d3d12.def
+index f365ee9..a648f9f 100644
+--- a/src/d3d12/d3d12.def
++++ b/src/d3d12/d3d12.def
+@@ -1,4 +1,4 @@
+-LIBRARY d3d12.dll
++LIBRARY ruxnd3d12.dll
+ EXPORTS
+     D3D12CreateDevice @101
+     D3D12GetDebugInterface @102
+diff --git a/src/d3d12/d3d12_32.def b/src/d3d12/d3d12_32.def
+new file mode 100644
+index 0000000..ee47cb4
+--- /dev/null
++++ b/src/d3d12/d3d12_32.def
+@@ -0,0 +1,9 @@
++LIBRARY ruxnd3d12_32.dll
++EXPORTS
++    D3D12CreateDevice @101
++    D3D12GetDebugInterface @102
++    D3D12CreateRootSignatureDeserializer
++    D3D12CreateVersionedRootSignatureDeserializer
++    D3D12SerializeRootSignature
++    D3D12SerializeVersionedRootSignature
++    D3D12GetInterface
+diff --git a/src/d3d12/d3d12_buffer.cpp b/src/d3d12/d3d12_buffer.cpp
+index 388392e..a9646db 100644
+--- a/src/d3d12/d3d12_buffer.cpp
++++ b/src/d3d12/d3d12_buffer.cpp
+@@ -63,17 +63,28 @@ public:
+     buffer = new Buffer(desc_.Width, device_->GetMTLDevice());
+ 
+     Flags<BufferAllocationFlag> flags;
+-    if (pHeap)
+-      buffer->rename(buffer->allocate(flags, pHeap->heap, Offset));
+-    else
+-      buffer->rename(buffer->allocate(flags));
++#ifdef DXMT_PVG
++    // Direct3D 12 gives every buffer a GPU address that is a multiple of
++    // 64 KiB, and engines place resources by it (r141: a heap offset of
++    // 32768 derived from our address, refused by the runtime).
++    flags.set(BufferAllocationFlag::GpuAddress64K);
++    if (!pHeap && desc_.Width > (8ull << 20) &&
++        (heap_props_.Type == D3D12_HEAP_TYPE_DEFAULT ||
++         (heap_props_.Type == D3D12_HEAP_TYPE_CUSTOM &&
++          heap_props_.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE)))
++      flags.set(BufferAllocationFlag::CpuInvisible);
++#endif
++    auto alloc = pHeap ? buffer->allocate(flags, pHeap->heap, Offset) : buffer->allocate(flags);
++    if (!alloc || !alloc->buffer())
++      return E_OUTOFMEMORY;
++    buffer->rename(std::move(alloc));
+     device_->RegisterResidencyAndVA(buffer->current());
+ 
+     return S_OK;
+   };
+ 
+   ~MTLD3D12Buffer() {
+-    if (buffer)
++    if (buffer && buffer->current())
+       device_->UnregisterResidencyAndVA(buffer->current());
+   }
+ 
+diff --git a/src/d3d12/d3d12_command_allocator.cpp b/src/d3d12/d3d12_command_allocator.cpp
+index 69c319b..ef2e1e3 100644
+--- a/src/d3d12/d3d12_command_allocator.cpp
++++ b/src/d3d12/d3d12_command_allocator.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "d3d12_command_allocator.hpp"
++#include "dxmt_occlusion_query.hpp"
+ #include "com/com_pointer.hpp"
+ 
+ namespace dxmt {
+@@ -58,6 +59,22 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+     return E_OUTOFMEMORY;
+   cpu_heap_offset_ = 0;
+ 
++#ifdef DXMT_PVG
++  if (!gpu_heap_buffer_) {
++    WMTBufferInfo buffer_info;
++    buffer_info.memory.set(nullptr);
++    buffer_info.length = kGPUHeapSize;
++    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
++    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
++    if (!gpu_heap_buffer_) {
++      ERR("CommandAllocator: failed to allocate gpu buffer");
++      return E_FAIL;
++    }
++    gpu_heap_ = buffer_info.memory.get();
++    gpu_heap_buffer_address_ = buffer_info.gpu_address;
++  }
++  gpu_heap_offset_ = 0;
++#else
+   if (!gpu_heap_)
+     gpu_heap_ = malloc(kGPUHeapSize);
+   if (!gpu_heap_)
+@@ -75,6 +92,7 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
+     return E_FAIL;
+   }
+   gpu_heap_buffer_address_ = buffer_info.gpu_address;
++#endif
+ 
+   encoder_current = nullptr;
+   encoder_last = nullptr;
+diff --git a/src/d3d12/d3d12_command_allocator.hpp b/src/d3d12/d3d12_command_allocator.hpp
+index 8f92a67..7a37649 100644
+--- a/src/d3d12/d3d12_command_allocator.hpp
++++ b/src/d3d12/d3d12_command_allocator.hpp
+@@ -21,6 +21,7 @@
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_command_clear.hpp"
+ #include "dxmt_ring_bump_allocator.hpp"
++#include <deque>
+ 
+ namespace dxmt {
+ 
+@@ -99,7 +100,9 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
+   EncoderData *encoder_current;
+   size_t encoder_count_;
+ 
+-  small_vector<EncoderData, 64> encoder_lists_;
++  // Each list holds the address returned by StartRecord until the pool
++  // is reset. Appending another list must keep all earlier heads in place.
++  std::deque<EncoderData> encoder_lists_;
+ 
+   small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
+ 
+@@ -113,10 +116,16 @@ public:
+   MTLD3D12CommandAllocatorImpl(MTLD3D12Device *pDevice, D3D12_COMMAND_LIST_TYPE Type);
+ 
+   ~MTLD3D12CommandAllocatorImpl() {
++    // A final recording can outlive the last Reset. Release its older
++    // CPU blocks as well as the current block. Reset empties this vector.
++    for (auto ptr : spilled_cpu_heap_)
++      free(ptr);
+     free(cpu_heap_);
+     cpu_heap_ = nullptr;
+     gpu_heap_buffer_ = {};
++#ifndef DXMT_PVG
+     free(gpu_heap_);
++#endif
+     gpu_heap_ = nullptr;
+   }
+ 
+@@ -244,6 +253,13 @@ public:
+     return *storage;
+   }
+ 
++  // What is left of the GPU heap (scratch for a geometry shader in
++  // compute must fit, DXMT_PVG).
++  size_t
++  GPUHeapRoom() const {
++    return gpu_heap_offset_ < kGPUHeapSize ? kGPUHeapSize - gpu_heap_offset_ : 0;
++  }
++
+   std::tuple<void *, size_t>
+   AllocateGPUHeap(size_t Length, size_t Alignment) {
+     if (!Length)
+diff --git a/src/d3d12/d3d12_command_encoder.hpp b/src/d3d12/d3d12_command_encoder.hpp
+index f735897..bb190bc 100644
+--- a/src/d3d12/d3d12_command_encoder.hpp
++++ b/src/d3d12/d3d12_command_encoder.hpp
+@@ -24,6 +24,23 @@
+ 
+ namespace dxmt {
+ 
++class MTLD3D12RootSignature;
++
++struct PassBindingSnapshot {
++  PassBindingSnapshot *next;
++  MTLD3D12RootSignature *rootsig;
++  uint64_t bound_mask;
++  uint32_t num_qwords;
++  obj_handle_t sampler_heap_buf;
++  uint64_t qwords[1];
++};
++
++struct PassResourceNode {
++  PassResourceNode *next;
++  obj_handle_t resource;
++  uint32_t usage;
++};
++
+ enum class EncoderType {
+   Null,
+   Clear,
+@@ -107,10 +124,16 @@ struct RenderEncoderData : EncoderData {
+   uint8_t dsv_readonly_flags = 0;
+   uint8_t render_target_count = 0;
+   bool use_visibility_result = 0;
++  bool use_tessellation = 0;
++  bool use_geometry = 0;
++  bool exact_residency = true;
++  PassBindingSnapshot *binding_head = nullptr;
++  PassResourceNode *extra_res_head = nullptr;
+ 
+   RenderEncoderData() {
+     type = EncoderType::Render;
+     cmd_head.type = WMTRenderCommandNop;
++    cmd_head.reserved[0] = 0;
+     cmd_head.next.set(nullptr);
+     cmd_tail = (wmtcmd_base *)&cmd_head;
+     cmd_prepass_head.type = WMTComputeCommandNop;
+@@ -134,10 +157,14 @@ struct BlitEncoderData : EncoderData {
+ struct ComputeEncoderData : EncoderData {
+   wmtcmd_compute_nop cmd_head;
+   wmtcmd_base *cmd_tail;
++  bool exact_residency = true;
++  PassBindingSnapshot *binding_head = nullptr;
++  PassResourceNode *extra_res_head = nullptr;
+ 
+   ComputeEncoderData() {
+     type = EncoderType::Compute;
+     cmd_head.type = WMTComputeCommandNop;
++    cmd_head.reserved[0] = 0;
+     cmd_head.next.set(0);
+     cmd_tail = (wmtcmd_base *)&cmd_head;
+   }

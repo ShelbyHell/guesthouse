@@ -34,7 +34,8 @@ const STILL_BUSY: &str = "Something else is still in progress.";
 const QEMU_PAUSED_WORDS: [&str; 2] = ["paused", "debug"];
 /// The tasks that set the guest's screen to the size in the machine's settings: the ones that end
 /// with Windows' desktop up, and a change to the display's settings.
-const SCREEN_TASKS: [&str; 5] = ["start", "install", "after_reboot", "install_display", "apply_display"];
+const SCREEN_TASKS: [&str; 6] =
+    ["start", "restart", "install", "after_reboot", "install_display", "apply_display"];
 const TASK_DIED: &str = "The task stopped before it finished. The log has more.";
 /// How a machine is told it would be one too many.
 /// Why there's no slot. Slots and their shared memory are the whole PC's, so another user's or another
@@ -81,6 +82,8 @@ pub struct Status {
     pub error: String,
     /// A task for this machine is running.
     pub busy: bool,
+    /// The running task's action, such as `start`, while there is one.
+    pub action: String,
     /// The running task gives the guest's screen the size in the machine's settings, as a start does.
     pub sets_screen: bool,
     /// Which VM it is, if it's running or has a task.
@@ -241,6 +244,12 @@ pub fn status_looking(
     if found.state == State::Running {
         found.jail_note = folder.as_deref().and_then(jailing::read_note).unwrap_or_default();
     }
+    // Last, so a paused machine keeps what was found of it running: its screen and its GPU's words.
+    if found.state == State::Running
+        && crate::pause::on_purpose(context, machine, found.slot.map(slots::number))
+    {
+        found.state = State::Paused;
+    }
     found
 }
 
@@ -280,14 +289,25 @@ fn what_is_running(context: &Context, machine: &Machine, before: Option<(u8, See
         return Status { state, error, slot, qemu, ..Status::default() };
     }
     let state = match task.action.as_str() {
-        "start" => State::Starting,
+        "start" | "restart" | "force_restart" => State::Starting,
         "install" => State::Installing,
         "stop" | "force" | "clean_up" => State::Stopping,
         _ => state,
     };
     let (step, error) = (task.step.clone(), task.error.clone());
     let sets_screen = SCREEN_TASKS.contains(&task.action.as_str());
-    Status { state, step, error, busy: true, sets_screen, slot: Some(number), qemu, ..Status::default() }
+    let action = task.action.clone();
+    Status {
+        state,
+        step,
+        error,
+        busy: true,
+        action,
+        sets_screen,
+        slot: Some(number),
+        qemu,
+        ..Status::default()
+    }
 }
 
 /// Starts a task that will outlive the app, and returns at once. It runs in the machine's slot, or

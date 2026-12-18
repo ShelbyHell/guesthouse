@@ -232,7 +232,6 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     use guesthouse_daemon::guest_memory::SharedMemory;
     use guesthouse_daemon::jail::{lock_calls, lock_files};
     use guesthouse_daemon::router::Router;
-    use guesthouse_daemon::server::Server;
     use guesthouse_daemon::startup::start_backend;
 
     let run_folder = slot.run_folder(&project);
@@ -247,7 +246,7 @@ fn serve_on_render_node<B: guesthouse_backend::Backend>(
     let config = session_config(limits, vendor);
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
-    let mut server = Server::bind(&run_folder, Router::new(session))?;
+    let mut server = bind_server(&run_folder, Router::new(session))?;
     lock_calls(locked)?;
     server.run()?;
     Ok(())
@@ -268,7 +267,6 @@ fn serve_nvidia(
     use guesthouse_daemon::guest_memory::SharedMemory;
     use guesthouse_daemon::jail::{Needs, lock_calls, lock_files};
     use guesthouse_daemon::router::Router;
-    use guesthouse_daemon::server::Server;
     use guesthouse_daemon::setup::{on_card, read_setup};
     use guesthouse_daemon::startup::start_backend;
 
@@ -297,14 +295,17 @@ fn serve_nvidia(
         backend.watch_queues();
     }
     let limits = MemoryLimits::new(backend.facts(), video_cap(cap.as_deref()), guest_ram(ram.as_deref()));
-    let config = session_config(limits, Vendor::Nvidia);
+    let mut config = session_config(limits, Vendor::Nvidia);
+    config.card_reserve = card_reserve(env::var("GUESTHOUSE_CARD_RESERVE_MIB").ok().as_deref());
+    if config.card_reserve != 0 {
+        backend.track_card_usage();
+    }
     let mut session = Session::new(backend, memory, config);
     session.timings_mut().set_enabled(env::var_os("GUESTHOUSE_TIMING").is_some());
     if env::var_os("GUESTHOUSE_HELD_COPIES").is_some() {
         session.set_copy_order(guesthouse_core::CopyOrder::Held);
     }
-    session.set_card_reserve(card_reserve(env::var("GUESTHOUSE_CARD_RESERVE_MIB").ok().as_deref()));
-    let mut server = Server::bind(&run_folder, Router::new(session))?;
+    let mut server = bind_server(&run_folder, Router::new(session))?;
     lock_calls(locked)?;
     server.run()?;
     Ok(())
@@ -321,7 +322,8 @@ fn start_publisher(maker: Maker, card: Option<&guesthouse_backend::PciAddress>) 
 
 /// The video memory kept free on the card, from `GUESTHOUSE_CARD_RESERVE_MIB`. None unless it is
 /// set: an allocation that would leave the card less goes to system memory, so the card's page
-/// tables and the daemon's channels still find room. It has run on no card so far.
+/// tables and the daemon's channels still find room. The reserve is best effort:
+/// the card is tried if spill space is exhausted or sensors are unavailable.
 #[cfg(feature = "nvidia")]
 fn card_reserve(setting: Option<&str>) -> u64 {
     let Some(text) = setting.map(str::trim) else { return 0 };
@@ -353,6 +355,22 @@ fn context_groups(setting: Option<&str>) -> bool {
 /// 1,024 µs, which a Direct3D 12 queue's waiting channel sits through every frame.
 #[cfg(feature = "nvidia")]
 const SHARED_CONTEXT_TIMESLICE_MICROS: u64 = 250;
+
+/// Binds the VM's sockets, and with `GUESTHOUSE_MIRROR=1` a mirror's too: a second viewer that shares
+/// the frames, for a program of the user's that shows the guest's screen itself. It's off unless
+/// asked for, as a mirror watches without the machine's screen knowing.
+#[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
+fn bind_server<B: guesthouse_backend::Backend, M: guesthouse_backend::GuestMemory>(
+    run_folder: &std::path::Path,
+    router: guesthouse_daemon::router::Router<B, M>,
+) -> std::io::Result<guesthouse_daemon::server::Server<B, M>> {
+    use guesthouse_daemon::environment::{MIRROR_VARIABLE, switch};
+    let mut server = guesthouse_daemon::server::Server::bind(run_folder, router)?;
+    if switch(env::var(MIRROR_VARIABLE).ok().as_deref(), false) {
+        server.serve_mirror()?;
+    }
+    Ok(server)
+}
 
 /// Whose card the session drives, for the settings that differ by vendor.
 #[cfg(any(feature = "stand-in", feature = "nvidia", feature = "amd", feature = "intel"))]
@@ -422,7 +440,6 @@ fn serve(slot: Slot, project: PathBuf) -> Result<(), Box<dyn std::error::Error>>
     use guesthouse_daemon::jail::{Needs, lock_calls, lock_files};
     use guesthouse_daemon::memory_files::MemoryFiles;
     use guesthouse_daemon::router::Router;
-    use guesthouse_daemon::server::Server;
 
     /// A window of the usual size, which costs nothing as the stand-in stores only what is written.
     const WINDOW_SIZE: u64 = 8 << 30;
@@ -449,7 +466,7 @@ fn serve(slot: Slot, project: PathBuf) -> Result<(), Box<dyn std::error::Error>>
     let memory = SparseMemory::new(WINDOW_BASE + WINDOW_SIZE);
     let router = Router::new(Session::new(backend, memory, session_config(limits, Vendor::Other)));
     log::warn!("serving {} with a stand-in GPU: this will not run a guest", run_folder.display());
-    let mut server = Server::bind(&run_folder, router)?;
+    let mut server = bind_server(&run_folder, router)?;
     lock_calls(locked)?;
     server.run()?;
     Ok(())

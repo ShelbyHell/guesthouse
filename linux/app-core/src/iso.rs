@@ -27,6 +27,7 @@ pub fn any_iso_maker() -> bool {
     ISO_MAKERS.iter().any(|program| on_path(program))
 }
 
+use guesthouse_answers_core::lang::{LANGUAGES_FILE, disc_ui_language};
 use guesthouse_answers_core::linux_host::editions::same_edition;
 /// The Windows 11 editions a guest runs here and the key that picks each, and the edition the answer
 /// file installs when the disc has no other: the Linux host's table, in the shared crate.
@@ -38,6 +39,8 @@ use guesthouse_answers_core::linux_host::wim::{
     MOST_WIM_XML, WIM_HEADER_SIZE, WIM_MAGIC, WIM_XML_ENTRY, field, utf16_text,
 };
 const READ_SECONDS: u64 = 60;
+const LANG_INI_SECONDS: u64 = 10;
+const MOST_LANG_INI: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Iso {
@@ -50,6 +53,8 @@ pub struct Iso {
     pub windows_disc: bool,
     /// The hardware an older Windows needs, kept with the machine after the disc is ejected.
     pub legacy_windows: Option<LegacyWindows>,
+    /// Setup UI language from `sources/lang.ini` on a Windows disc (e.g. `en-US`, `en-GB`).
+    pub ui_language: Option<String>,
 }
 
 const UBUNTU_KERNEL: &str = "casper/vmlinuz";
@@ -79,6 +84,7 @@ fn read_ubuntu(names: &HashMap<String, &str>) -> Option<Iso> {
             edition: package.to_owned(),
             windows_disc: false,
             legacy_windows: None,
+            ui_language: None,
         },
     ))
 }
@@ -91,6 +97,7 @@ impl Iso {
             edition: String::new(),
             windows_disc: false,
             legacy_windows: None,
+            ui_language: None,
         }
     }
 
@@ -122,6 +129,39 @@ fn wim_images(path: &str, entry: &str) -> Vec<(String, String, u32, String)> {
 fn is_windows_7(images: &[(String, String, u32, String)]) -> bool {
     !images.is_empty()
         && images.iter().all(|(_, _, build, arch)| LegacyWindows::from_wim(*build, arch).is_some())
+}
+
+/// Extracts one small file from a disc via 7z, capped to `max_bytes` and `LANG_INI_SECONDS`.
+fn read_disc_file(path: &str, entry: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut child = Command::new("7z")
+        .args(["x", "-so", "-spd", "--", path, entry])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take(max_bytes as u64).read_to_end(&mut bytes);
+        let _ = sender.send(bytes);
+    });
+    let bytes = receiver.recv_timeout(Duration::from_secs(LANG_INI_SECONDS)).ok();
+    let _ = child.kill();
+    let _ = child.wait();
+    bytes
+}
+
+/// Reads Setup's first UI language from `sources/lang.ini` on `path`, if present.
+pub fn read_ui_language(path: &str) -> Option<String> {
+    let listing = list_disc(path).ok()?;
+    let entry = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("Path = "))
+        .find(|name| name.eq_ignore_ascii_case(LANGUAGES_FILE))?;
+    let bytes = read_disc_file(path, entry, MOST_LANG_INI)?;
+    disc_ui_language(&bytes)
 }
 
 /// 7z's listing of a disc, held to a time limit as a damaged file can take for ever.
@@ -225,12 +265,17 @@ fn read_disc(path: &str, look: Look) -> Result<Iso> {
         });
         if let Some((name, shown, build, _)) = found {
             let title = format!("{shown}, build {build}");
+            let ui_language = names
+                .get(LANGUAGES_FILE)
+                .and_then(|lang_entry| read_disc_file(path, lang_entry, MOST_LANG_INI))
+                .and_then(|bytes| disc_ui_language(&bytes));
             return Ok(Iso {
                 kind: Kind::Windows,
                 title,
                 edition: name.clone(),
                 windows_disc: true,
                 legacy_windows: None,
+                ui_language,
             });
         }
     }
@@ -605,6 +650,27 @@ mod tests {
         let scratch = Scratch::new();
         let path = scratch.write("text.iso", "this is not a disc").display().to_string();
         assert!(read_iso(&path).unwrap_err().0.contains("not a disc image"));
+    }
+
+    #[test]
+    fn reads_setup_ui_language_from_lang_ini_on_windows_disc() {
+        let scratch = Scratch::new();
+        let wim_bytes = wim(&["Windows 11 Pro"], 26100, 9);
+        let intl = make_iso(
+            &scratch,
+            "win11-intl",
+            &[
+                ("sources/install.wim", &wim_bytes),
+                ("sources/lang.ini", b"[Available UI Languages]\r\nen-GB = 3\r\n"),
+            ],
+        );
+        let found = read_iso(&intl).unwrap();
+        assert_eq!(found.kind, Kind::Windows);
+        assert_eq!(found.ui_language.as_deref(), Some("en-GB"));
+        assert_eq!(read_ui_language(&intl).as_deref(), Some("en-GB"));
+
+        let no_lang = make_iso(&scratch, "win11-nolang", &[("sources/install.wim", &wim_bytes)]);
+        assert_eq!(read_iso(&no_lang).unwrap().ui_language, None);
     }
 
     #[test]

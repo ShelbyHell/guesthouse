@@ -181,6 +181,7 @@ fn plain_plan(
             edition: String::new(),
             windows_disc: false,
             legacy_windows: None,
+            ui_language: None,
         },
         described: Described { title: title.to_owned(), text, ..Described::default() },
         cores: sizes.cores.min(physical_cores(&context.cpus)),

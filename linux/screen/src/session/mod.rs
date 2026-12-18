@@ -28,16 +28,17 @@ use guesthouse_app_core::host_sensors::{HostSensors, sensors_file};
 use guesthouse_app_core::input::{Guest, INPUT_SOCKET, MOUSE, TABLET, TABLET_RANGE};
 use guesthouse_app_core::library::save_thumbnail;
 use guesthouse_app_core::log::write_log;
-use guesthouse_app_core::machine::{Kind, Machine};
+use guesthouse_app_core::machine::{Kind, Machine, load as load_machine};
 use guesthouse_app_core::overlay;
 use guesthouse_app_core::remote_view;
+use guesthouse_app_core::screen::Showing;
 use guesthouse_app_core::screen::app_request::{AppRequest, ask_app};
 use guesthouse_app_core::screen::keys::{CAPTURE_KEYS, FULLSCREEN_KEYS, shortcuts_on_focus};
 use guesthouse_app_core::screen::open_mark::OpenMark;
 use guesthouse_app_core::screen_gpu::{machine_card, memory_frames};
 use guesthouse_app_core::settings::{read_prefs, write_prefs};
 use guesthouse_app_core::tasks::{State, launch, slot_of, status as vm_status};
-use guesthouse_app_core::vm_args::FORWARDED_INPUT_SOCKET;
+use guesthouse_app_core::vm_args::{CLIPBOARD_SOCKET, FORWARDED_INPUT_SOCKET};
 use guesthouse_basics::theme::ThemePalette;
 use guesthouse_basics::window_state::SavedWindow;
 use guesthouse_frame_socket::Format;
@@ -111,6 +112,8 @@ pub struct ScreenSession {
     pub machine: Machine,
     pub known: Machine,
     pub opened: SavedWindow,
+    /// How this start was asked to show the machine, beyond what the machine's settings say.
+    pub showing: Showing,
     pub _open_mark: Option<OpenMark>,
     pub _screen_mark: Option<ScreenMark>,
     pub run_folder: PathBuf,
@@ -150,6 +153,7 @@ pub struct ScreenSession {
     pub overlay_last: (u64, Instant),
     pub window_size: Option<WindowSize>,
     pub clipboard: Option<ClipboardWorker>,
+    pub clipboard_tx: calloop::channel::Sender<String>,
     pub files: Option<Arc<FileLink>>,
     pub bar: BarState,
     pub palette: ThemePalette,
@@ -161,6 +165,7 @@ pub struct ScreenSession {
     pub thumb_grabber_tried: bool,
     pub running: bool,
     pub remote_view_checked: Instant,
+    pub settings_checked: Instant,
     pub button_layout: Option<String>,
 }
 
@@ -207,11 +212,7 @@ impl ScreenSession {
         } else {
             None
         };
-        let clipboard = if machine.clipboard && machine.kind == Kind::Windows {
-            Some(ClipboardWorker::start(context.clone(), machine.clone(), slot, clipboard_tx))
-        } else {
-            None
-        };
+        let clipboard = start_clipboard(&context, &machine, slot, &run_folder, clipboard_tx.clone());
         let files = if machine.kind == Kind::Windows {
             Some(FileLink::new(context.clone(), machine.clone(), slot, files_tx))
         } else {
@@ -223,6 +224,7 @@ impl ScreenSession {
             machine,
             known,
             opened,
+            showing: Showing::default(),
             _open_mark: open_mark,
             _screen_mark: screen_mark,
             run_folder,
@@ -261,6 +263,7 @@ impl ScreenSession {
             overlay_last: (0, Instant::now()),
             window_size,
             clipboard,
+            clipboard_tx,
             files,
             bar,
             palette,
@@ -272,6 +275,7 @@ impl ScreenSession {
             thumb_grabber_tried: false,
             running: true,
             remote_view_checked: Instant::now(),
+            settings_checked: Instant::now(),
             button_layout,
         }
     }
@@ -410,6 +414,36 @@ impl ScreenSession {
     /// Polls machine status; returns `false` if the VM has stopped and the screen should close.
     pub fn check_machine_running(&mut self) -> bool {
         let status = vm_status(&self.context, &self.machine);
+        if self.settings_checked.elapsed() >= Duration::from_secs(1) {
+            self.settings_checked = Instant::now();
+            if let Ok(fresh) = load_machine(&self.context, &self.machine.id) {
+                if fresh.window_size_off != self.machine.window_size_off {
+                    self.machine.window_size_off = fresh.window_size_off;
+                    self.known.window_size_off = fresh.window_size_off;
+                    if self.machine.sizes_to_window() {
+                        if self.window_size.is_none() {
+                            let slot = slot_of(&self.context, &self.machine);
+                            self.window_size =
+                                WindowSize::new(self.context.clone(), self.machine.clone(), slot);
+                        }
+                    } else {
+                        self.window_size = None;
+                    }
+                }
+                if fresh.clipboard != self.machine.clipboard {
+                    self.machine.clipboard = fresh.clipboard;
+                    self.known.clipboard = fresh.clipboard;
+                    let slot = slot_of(&self.context, &self.machine);
+                    self.clipboard = start_clipboard(
+                        &self.context,
+                        &self.machine,
+                        slot,
+                        &self.run_folder,
+                        self.clipboard_tx.clone(),
+                    );
+                }
+            }
+        }
         if let Some(ws) = self.window_size.as_mut() {
             ws.follow_tasks(&status);
         }
@@ -826,10 +860,28 @@ mod tests {
     }
 }
 
+fn start_clipboard(
+    context: &Arc<Context>,
+    machine: &Machine,
+    slot: Option<guesthouse_daemon::slot::Slot>,
+    run_folder: &std::path::Path,
+    clipboard_tx: calloop::channel::Sender<String>,
+) -> Option<ClipboardWorker> {
+    if !machine.clipboard || machine.android() || machine.macos() {
+        return None;
+    }
+    if machine.kind == Kind::Windows {
+        Some(ClipboardWorker::start(context.clone(), machine.clone(), slot, clipboard_tx))
+    } else {
+        Some(ClipboardWorker::start_socket(run_folder.join(CLIPBOARD_SOCKET), clipboard_tx))
+    }
+}
+
 /// Whether a machine in this state has a screen to show. An install has one: that is where the
-/// guest's own installer is answered. The window closes itself when this turns false.
+/// guest's own installer is answered. A paused machine keeps its window, with the picture it
+/// stopped at. The window closes itself when this turns false.
 fn has_screen(state: State) -> bool {
-    matches!(state, State::Running | State::Starting | State::Installing)
+    matches!(state, State::Running | State::Starting | State::Installing | State::Paused)
 }
 
 #[cfg(test)]
@@ -841,6 +893,7 @@ mod has_screen_tests {
         assert!(has_screen(State::Installing));
         assert!(has_screen(State::Starting));
         assert!(has_screen(State::Running));
+        assert!(has_screen(State::Paused), "a paused machine keeps its window");
         assert!(!has_screen(State::Off));
     }
 }

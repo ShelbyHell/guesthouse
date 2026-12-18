@@ -7,6 +7,7 @@ mod agent_port;
 mod amd;
 mod android;
 mod arguments;
+mod clipboard_port;
 mod disk_node;
 #[cfg(test)]
 mod drive_rules;
@@ -17,6 +18,7 @@ mod macos;
 mod nic;
 mod own_linux;
 mod passt_age;
+mod plugin_ports;
 mod qemu_jail;
 mod remote_view_forward;
 mod serial;
@@ -28,6 +30,7 @@ mod ubuntu;
 pub use agent_port::{AGENT_CHARDEV, AGENT_PORT_NAME, AGENT_SOCKET};
 pub use amd::{AmdBoot, RENDER_SERVER};
 pub use android::{AndroidBoot, AndroidCard, LOGCAT_FILE};
+pub use clipboard_port::{CLIPBOARD_CHARDEV, CLIPBOARD_PORT_NAME, CLIPBOARD_SOCKET};
 pub use disk_node::names_disk_file;
 pub use drives::names_system_drive;
 pub use macos::{MacosBoot, MacosCard, UDMABUF};
@@ -175,6 +178,8 @@ pub struct VmPlan {
     pub cores: u32,
     pub ram: String,
     pub screen: String,
+    /// Reims needs the rate before the guest starts.
+    pub refresh_hz: u32,
     /// The disk image. Empty for a machine that starts from `system_drive`.
     pub disk: String,
     /// The drive of this PC the guest starts from in place of a disk image, which the app opens and
@@ -252,6 +257,8 @@ pub struct VmPlan {
     /// The files the machine's disk is built on, as its settings name them. A start refuses a disk
     /// whose header names others.
     pub backing_files: Vec<BackingFile>,
+    /// The guest ports of the plugins the machine runs: see `plugin_ports.rs`.
+    pub plugin_ports: Vec<crate::plugins::PlannedPort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +308,7 @@ impl VmPlan {
         };
         let mac = card_address(context, machine, &boot);
         let shape = machine.system_drive.as_ref().map(|drive| crate::system_drive::Shape::of(context, drive));
+        let plugin_ports = plugin_ports::plugin_ports_for(context, machine, &boot);
         Self {
             boot,
             legacy_windows: machine.legacy_windows,
@@ -317,6 +325,7 @@ impl VmPlan {
                 .flatten(),
             cores: machine.cores,
             ram: format!("{}G", machine.ram_gib),
+            refresh_hz: machine.screen_refresh_hz(),
             // Its device takes any size, where the VGA only has the firmware's.
             screen: if machine.macos() || machine.android() {
                 machine.screen.clone()
@@ -374,6 +383,7 @@ impl VmPlan {
             drives_by_path: None,
             throwaway: None,
             backing_files: machine.backing_files.clone(),
+            plugin_ports,
             run_folder,
         }
     }

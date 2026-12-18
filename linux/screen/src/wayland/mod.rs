@@ -191,7 +191,7 @@ impl WaylandScreen {
     pub fn run(
         session: ScreenSession,
         signals: Option<Signals>,
-        activate_rx: calloop::channel::Channel<Option<String>>,
+        activate_rx: calloop::channel::Channel<crate::bus::Activation>,
         clipboard_rx: calloop::channel::Channel<String>,
         files_rx: calloop::channel::Channel<FileEvent>,
     ) -> Result<(), String> {
@@ -209,7 +209,7 @@ impl WaylandScreen {
 
         let init_w = (session.opened.width as i32).max(320);
         let init_h = (session.opened.height as i32).max(200);
-        let start_fs = session.machine.opens_fullscreen;
+        let start_fs = session.machine.opens_fullscreen || session.showing.fullscreen;
         let start_max = session.opened.maximized && !start_fs;
         let wants_tiles = !session.memory_frames;
 
@@ -311,16 +311,19 @@ impl WaylandScreen {
 
         // D-Bus single-instance Activate channel.
         let _ = loop_handle.insert_source(activate_rx, |ev, _, s: &mut Self| {
-            if let calloop::channel::Event::Msg(token) = ev {
-                s.raise_window(token.as_deref());
+            if let calloop::channel::Event::Msg(asked) = ev {
+                s.show(&asked.showing);
+                s.raise_window(asked.token.as_deref());
             }
         });
 
-        // Guest clipboard -> Wayland clipboard.
+        // Guest clipboard -> Wayland clipboard (set immediately when focused, otherwise on Enter).
         let _ = loop_handle.insert_source(clipboard_rx, |ev, _, s: &mut Self| {
             if let calloop::channel::Event::Msg(text) = ev
                 && let Some(cw) = s.session.clipboard.as_mut()
-                && let Some(text) = cw.on_guest_text(text)
+                && cw.on_guest_text(text).is_some()
+                && s.session.focused
+                && let Some(text) = cw.take_pending_for_host()
                 && let Some(mgr) = &s.data_mgr
             {
                 let qh = s.qh.clone();
@@ -501,7 +504,7 @@ impl WaylandScreen {
             toplevel.set_maximized();
         }
         if self.fullscreen {
-            toplevel.set_fullscreen(None);
+            toplevel.set_fullscreen(self.output_named(self.session.showing.output.as_deref()).as_ref());
         }
         // Consume any desktop launch activation token so GNOME clears its startup loading cursor.
         if let (Some(act), Some(tok)) = (&self.activation, crate::bus::start_token()) {
@@ -535,12 +538,15 @@ impl WaylandScreen {
         }
         self.painter.layout_bar(&mut self.session.bar, self.width as f32);
 
+        // The parent is also the Vulkan swapchain surface. Its buffers are in
+        // device pixels, but the compositor configures logical window units.
+        // Keep the destination current even when Vulkan owns the next commit.
+        if let Some(vp) = &self.parent_viewport {
+            vp.set_destination(self.width, self.height);
+        }
         if let (Some(surf), Some(buf)) = (&self.surface, &self.parent_black_buf)
             && !self.use_vulkan
         {
-            if let Some(vp) = &self.parent_viewport {
-                vp.set_destination(self.width, self.height);
-            }
             if let Some(comp) = &self.compositor {
                 let opaque = comp.create_region(qh, ());
                 opaque.add(0, 0, self.width, self.height);

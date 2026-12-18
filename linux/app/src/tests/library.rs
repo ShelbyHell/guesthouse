@@ -16,7 +16,7 @@ fn the_store_s_machines_are_listed_and_the_first_is_shown() {
     assert_eq!(names, ["Windows 11", "Ubuntu"]);
     assert_eq!(model.selected_machine.as_deref(), Some("w11"));
     assert_eq!(model.tabs(), crate::view_model::tabs(), "a Windows machine has every tab");
-    assert_eq!(model.tabs().len(), 8);
+    assert_eq!(model.tabs().len(), 9);
     // Linux has no service, so the sidebar has no dot for one.
     assert_eq!(model.host.service_pill, None);
     assert!(model.machines[0].console.is_none());
@@ -91,6 +91,7 @@ fn a_failed_start_says_why_on_the_machine_and_in_a_toast() {
         counters: Default::default(),
         waiting: Default::default(),
         tools_owed: Default::default(),
+        logs: Default::default(),
         writes_at_look: app.writes,
     })));
     let model = crate::view_model::build(&app);
@@ -136,11 +137,11 @@ fn a_machine_is_offered_only_the_tabs_it_has_cards_on_and_overview_takes_over() 
     let mut app = app_with(&scratch, machines(&scratch));
     act(&mut app, UiAction::SelectTab(Network));
     let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
-    assert_eq!(model.tabs(), [Overview, Hardware, Display, Storage, Sharing, Advanced]);
+    assert_eq!(model.tabs(), [Overview, Hardware, Display, Storage, Sharing, Plugins, Advanced]);
     // Network isn't Ubuntu's: Overview shows, and stays when Windows is chosen again.
     assert_eq!((app.tab, model.shown_tab()), (Overview, Overview));
     let model = act(&mut app, UiAction::SelectMachine("w11".into()));
-    assert_eq!((model.tabs().len(), model.shown_tab()), (8, Overview));
+    assert_eq!((model.tabs().len(), model.shown_tab()), (9, Overview));
     // A tab both have is kept.
     act(&mut app, UiAction::SelectTab(Display));
     let model = act(&mut app, UiAction::SelectMachine("ubuntu".into()));
@@ -284,6 +285,7 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
             counters: Default::default(),
             waiting: Default::default(),
             tools_owed: ["w11".to_owned()].into(),
+            logs: Default::default(),
             writes_at_look: app.writes,
         })));
         app.jobs.take().into_iter().map(|job| job.what).collect::<Vec<_>>()
@@ -312,4 +314,110 @@ fn a_running_machine_gets_this_builds_tools_once_for_its_run() {
     assert_eq!(look(&mut app, second, false), ["guest tools w11"], "a new run of the VM");
     app.look_only = true;
     assert!(look(&mut app, seen(42, 3000), false).is_empty());
+}
+
+#[test]
+fn power_menu_offers_graceful_and_forced_options_and_dispatches_each() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    // Stopped machine has no power menu.
+    assert!(crate::view_model::build(&app).machines[0].power_menu.is_empty());
+
+    app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
+    let model = crate::view_model::build(&app);
+    let asks: Vec<PowerAsk> = model.machines[0].power_menu.iter().map(|i| i.ask).collect();
+    assert_eq!(
+        asks,
+        [PowerAsk::Pause, PowerAsk::ShutDown, PowerAsk::Restart, PowerAsk::ForceRestart, PowerAsk::ForceOff]
+    );
+
+    act(&mut app, UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::Restart))));
+    assert!(app.jobs.whats().contains(&"restart w11".to_owned()));
+
+    act(
+        &mut app,
+        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::ForceRestart))),
+    );
+    assert!(app.jobs.whats().contains(&"force_restart w11".to_owned()));
+
+    let model = act(
+        &mut app,
+        UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), PowerAsk::ForceOff))),
+    );
+    assert_eq!(app.question, Some(Question::ForceOff("w11".into())));
+    assert_eq!(model.dialog.expect("force off confirm").confirm_label, "Force Off");
+}
+
+#[test]
+fn pause_is_offered_only_where_it_is_turned_on_and_a_paused_machine_offers_continue() {
+    use guesthouse_ui::areas::dialogs::{DialogsAction, MacUiAction, PowerAsk};
+    let power = |ask| UiAction::Dialogs(DialogsAction::Mac(MacUiAction::Power("w11".into(), ask)));
+    let asks = |app: &crate::app::App| -> Vec<PowerAsk> {
+        crate::view_model::build(app).machines[0].power_menu.iter().map(|entry| entry.ask).collect()
+    };
+    let titles = |app: &crate::app::App| -> Vec<String> {
+        app.palette_commands().into_iter().filter(|c| c.group == "Machine").map(|c| c.title).collect()
+    };
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.entry_mut("w11").unwrap().status = Status { state: State::Running, ..Status::default() };
+    app.palette = Some(Default::default());
+    assert_eq!(asks(&app)[0], PowerAsk::Pause);
+    assert!(titles(&app).contains(&"Pause".to_owned()));
+    act(&mut app, power(PowerAsk::Pause));
+    assert!(app.jobs.whats().contains(&"pause w11".to_owned()), "{:?}", app.jobs.whats());
+
+    app.entry_mut("w11").unwrap().status = Status { state: State::Paused, ..Status::default() };
+    let model = crate::view_model::build(&app);
+    let machine = &model.machines[0];
+    assert_eq!(machine.status, MachineStatus::Paused);
+    assert_eq!(machine.stop_label, "Shut Down");
+    let menu: Vec<(PowerAsk, bool)> =
+        machine.power_menu.iter().map(|entry| (entry.ask, entry.enabled)).collect();
+    assert_eq!(
+        menu,
+        [
+            (PowerAsk::Continue, true),
+            (PowerAsk::ShutDown, true),
+            (PowerAsk::Restart, true),
+            (PowerAsk::ForceRestart, false),
+            (PowerAsk::ForceOff, true),
+        ]
+    );
+    assert!(titles(&app).contains(&"Continue".to_owned()));
+    act(&mut app, power(PowerAsk::Continue));
+    assert!(app.jobs.whats().contains(&"continue w11".to_owned()));
+    // Shut Down of a paused machine is the stop task, which continues it first.
+    act(&mut app, UiAction::StopMachine("Windows 11".into()));
+    assert!(app.jobs.whats().contains(&"stop w11".to_owned()));
+}
+
+#[test]
+fn gpu_info_lives_in_graphics_box_and_activity_log_reads_real_logs() {
+    let scratch = Scratch::new();
+    let mut app = app_with(&scratch, machines(&scratch));
+    app.entry_mut("w11").unwrap().status = Status {
+        state: State::Running,
+        guest_gpu: "GPU: AMD Radeon AI PRO R9700 · Driver 32.0".into(),
+        ..Status::default()
+    };
+    let kept = guesthouse_app_core::kept_logs::kept_folder(&app.context, "w11");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("qemu.log"), "char device redirected to /dev/pts/4\n").unwrap();
+    std::fs::write(kept.join(guesthouse_app_core::daemon::OUTPUT_FILE), "guesthouse-gpu ready\n").unwrap();
+
+    let tailed = crate::app::logs::tail_for_machine(
+        &app.context,
+        &app.entry("w11").unwrap().machine,
+        &app.entry("w11").unwrap().status,
+    );
+    assert!(tailed.iter().any(|l| l.contains("[qemu] char device redirected")));
+    assert!(tailed.iter().any(|l| l.contains("[daemon] guesthouse-gpu ready")));
+
+    app.entry_mut("w11").unwrap().logs = tailed;
+    let model = crate::view_model::build(&app);
+    assert!(model.machines[0].graphics_detail.contains("AMD Radeon AI PRO R9700"));
+    assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[qemu]")));
+    assert!(model.machines[0].activity_lines.iter().any(|l| l.contains("[daemon]")));
 }

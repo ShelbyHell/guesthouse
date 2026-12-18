@@ -48,6 +48,17 @@ targets:
         inputFiles:
           - $(SRCROOT)/build/Guesthouse
         basedOnDependencyAnalysis: false
+      - name: Bundle Kosmodrom Monitor
+        script: |
+          set -eu
+          src="$SRCROOT/../tools/kosm-monitor/kit"
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Kosmodrom"
+          mkdir -p "$dest/windows"
+          cd "$src"
+          cp "Kosmodrom Monitor.command" monitor.py library.py kosm-apps kosm-live kosm-bench live_scene.py passes.py profile_stream.py README.md "$dest/"
+          cp windows/Profile-App.ps1 windows/LiveProfile.cs windows/README.md "$dest/windows/"
+          chmod +x "$dest/Kosmodrom Monitor.command" "$dest"/kosm-*
+        basedOnDependencyAnalysis: false
       - name: Copy the agent launchd plist
         script: |
           mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"
@@ -127,6 +138,9 @@ targets:
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Guesthouse shares the Mac microphone with this virtual machine when you turn on its microphone.
         INFOPLIST_KEY_NSCameraUsageDescription: Guesthouse shares the Mac camera with this virtual machine when you turn on its camera.
         INFOPLIST_KEY_CFBundleDisplayName: Guesthouse
+        INFOPLIST_KEY_NSDesktopFolderUsageDescription: Guesthouse needs access to Desktop to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDocumentsFolderUsageDescription: Guesthouse needs access to Documents to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDownloadsFolderUsageDescription: Guesthouse needs access to Downloads to share it with the virtual machine you selected.
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSHumanReadableCopyright: Copyright (C) 2026 RUXN LLC and contributors. GPL-2.0-or-later.
         ENABLE_HARDENED_RUNTIME: YES
@@ -156,6 +170,9 @@ targets:
         # The identifier the app checks the agent by, which comes from this embedded Info.plist.
         GENERATE_INFOPLIST_FILE: YES
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        INFOPLIST_KEY_NSDesktopFolderUsageDescription: Guesthouse needs access to Desktop to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDocumentsFolderUsageDescription: Guesthouse needs access to Documents to share it with the virtual machine you selected.
+        INFOPLIST_KEY_NSDownloadsFolderUsageDescription: Guesthouse needs access to Downloads to share it with the virtual machine you selected.
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_APP_SANDBOX: NO

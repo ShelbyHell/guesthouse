@@ -4,6 +4,7 @@
 
 use super::refresh::Report;
 use super::{App, Entry, Message, Question};
+use guesthouse_app_core::actions::{CONTINUE_TASK, PAUSE_TASK};
 use guesthouse_app_core::ending;
 use guesthouse_app_core::log::write_log;
 use guesthouse_app_core::machine::{MACHINE_FILE, Machine};
@@ -58,9 +59,11 @@ impl App {
             let open = report.open_windows.get(id).cloned().unwrap_or_default();
             let counted = report.counters.get(id).copied();
             let waiting = report.waiting.get(id).cloned();
+            let logs = report.logs.get(id).cloned().unwrap_or_default();
             if let Some(entry) = self.entry_mut(id) {
                 entry.open = open;
                 entry.waiting = waiting;
+                entry.logs = logs;
                 entry.taking = counted.map(|(at, now)| {
                     let before = entry.counters.as_ref();
                     let elapsed = before.map_or_else(Default::default, |(then, _)| at.duration_since(*then));
@@ -133,8 +136,10 @@ impl App {
     /// A VM can go at any moment, and Off doesn't say it wasn't meant to. A machine seen running reads
     /// as off only once its QEMU has ended.
     fn say_what_stopped(&mut self, report: &Report) {
+        // A paused machine's QEMU is still there, and is watched as a running one's is.
         let up = |(id, status): (&String, &guesthouse_app_core::tasks::Status)| {
-            Some((id.clone(), status.slot.zip(status.qemu).filter(|_| status.state == State::Running)?))
+            let alive = matches!(status.state, State::Running | State::Paused);
+            Some((id.clone(), status.slot.zip(status.qemu).filter(|_| alive)?))
         };
         let running: BTreeMap<String, (u8, Seen)> = report.statuses.iter().filter_map(up).collect();
         let before = std::mem::replace(&mut self.watch.running_before, running.clone());
@@ -197,13 +202,37 @@ impl App {
         self.launch_on(id, action);
     }
 
-    /// Shut Down while it runs; otherwise only cutting the power is left, which asks first.
+    /// Shut Down while it runs or is paused, which its task continues first; otherwise only cutting
+    /// the power is left, which asks first.
     pub fn stop_machine(&mut self, id: &str) {
         let Some(entry) = self.entry(id) else { return };
-        if entry.status.state == State::Running && !entry.status.busy {
+        if matches!(entry.status.state, State::Running | State::Paused) && !entry.status.busy {
             self.launch_on(id, "stop");
         } else if entry.status.state != State::Off {
             self.ask(Question::ForceOff(id.to_owned()));
+        }
+    }
+
+    /// Answers the split power menu's ACPI shutdown, ACPI restart, force restart, and force off (#1003).
+    pub fn power_machine(&mut self, id: &str, ask: guesthouse_ui::areas::dialogs::PowerAsk) {
+        use guesthouse_ui::areas::dialogs::PowerAsk;
+        let Some(entry) = self.entry(id) else { return };
+        let state = entry.status.state;
+        let busy = entry.status.busy;
+        match ask {
+            PowerAsk::ShutDown => self.stop_machine(id),
+            PowerAsk::Restart if matches!(state, State::Running | State::Paused) && !busy => {
+                self.launch_on(id, "restart");
+            }
+            PowerAsk::Pause if state == State::Running && !busy => {
+                self.launch_on(id, PAUSE_TASK);
+            }
+            PowerAsk::Continue if state == State::Paused && !busy => self.launch_on(id, CONTINUE_TASK),
+            PowerAsk::ForceRestart if matches!(state, State::Running | State::Starting) => {
+                self.launch_on(id, "force_restart");
+            }
+            PowerAsk::ForceOff if state != State::Off => self.ask(Question::ForceOff(id.to_owned())),
+            _ => {}
         }
     }
 

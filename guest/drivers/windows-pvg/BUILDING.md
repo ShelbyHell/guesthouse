@@ -59,6 +59,52 @@ On a Windows ARM64 test guest with Kosmodrom, put `d3d12more-x64.exe` from the D
 
 The two controls and three partial-mask cases should each report `wrong=0/256` for both colour patterns. The vertex and pixel shaders read all four components even when the input usage mask reports only X. This test runs only when named in direct DXMT mode because the modified shaders are unsigned.
 
+## Checking private placed buffers
+
+Winemetal can keep a Metal buffer view after the guest releases its
+resource. The heap still owns the storage. The next resource gets a new
+guest object and a reference to the heap. Reuse requires the same private
+heap, 64 KiB aligned offset, options and exact length (1 to 65,536 bytes),
+and completion of the previous submission. Both lengths at one offset
+share the completion mark. Releasing the heap retires its views.
+
+Set `RUXN_PLACED_BUFFERS` before starting the process. It defaults to off.
+Use `1` for one length at each of 2,048 table entries, or `2` for two
+lengths at each of 1,024 entries. Either mode retains at most 2,048 idle
+views. Collisions and work in flight can reduce reuse. Shared heaps keep
+their usual path.
+
+Run these explicit tests with the installed driver on Windows ARM64.
+Use a fresh process for each setting. Leave profiling off for timings.
+
+    set RUXN_PLACED_BUFFERS=1
+    d3d12more.exe system placedwidth
+    set RUXN_PLACED_BUFFERS=2
+    d3d12more.exe system placedwidth
+    d3d12more.exe system placedbuf
+    d3d12more.exe system placedupload
+    set RUXN_PLACED_BUFFERS=
+
+`placedwidth` alternates lengths at 76 fixed offsets, introduces a third
+length and returns to the first two. Each block checks addresses and reads
+back previously written bytes, a full write and a partial overwrite. Look
+for eight completed fences and `placedwidth PASS`. Compare blocks 3 and 4
+after both lengths have been seen. The other tests compare repeated and
+fresh offsets on default and upload heaps.
+
+For a separate diagnostic run set `RUXNUMD_PROFILE_DIR` to an existing
+directory, `RUXNUMD_FRAME_STATS=1` and `RUXNUMD_TIMELINE=1`. The process
+profile replaces verbose buffer and successful placement records with
+per-Present `umd12 timing` lines. Each records the performance counter,
+frequency and the count, summed ticks, earliest start and latest end of
+inner CreatePlacedResource calls reported since the last sample. Calls
+on different threads can overlap. Zero calls give zero timestamps.
+`umd12 pixel` times shader handling in the driver and `umd12 pipeline`
+times the inner graphics pipeline creation. Match them by pixel shader
+hash. These CPU timings exclude work before the driver receives the
+shader and do not measure GPU execution. With reuse enabled,
+`winemetal: placed_v2` reports cumulative lookups, hits and idle views.
+
 ## Signing
 
 Build the Kosmodrom panel on Windows before gathering the files to sign. From the repository root,
@@ -109,3 +155,25 @@ The peers negotiate display order and LZ4 independently. The Windows reader init
 ## The package of loose files
 
 Mac apps from before the setup program fetch the driver as loose files. With the files signed, `release/package.sh SIGNED_DIR OUT_DIR` lays that package out: each file under the name it's published by, a `.sha256` beside each, and `guesthouse-windows-driver-latest.json`. `SIGNED_DIR` holds `ruxnwddm.sys`, `ruxnwddm-full.inf`, `ruxnwddm-full.cat`, `ruxnumd.dll`, `winemetal.dll`, `ruxndxgi.dll`, `ruxnd3d11.dll`, `ruxnd3d12.dll`, `ruxnvk.dll`, `ruxnvk_icd.json`, `ruxngl.dll`, the 32-bit x86 WoW64 files (`ruxnumd32.dll`, `winemetal32.dll`, `ruxndxgi32.dll`, `ruxnd3d11_32.dll`, `ruxnd3d12_32.dll`, `ruxnvk32.dll`, `ruxnvk32_icd.json`, `ruxngl32.dll`), `guesthouse-kosm-panel.exe`, and the public certificate as `ruxn-driver.cer`.
+
+## Checking D3D12 logic operations
+
+Build DXMT and winemetal together when changing the pipeline interface.
+On a Windows guest with the driver installed, run the two commands from
+the test programs directory.
+
+```bat
+d3d12logic-x64.exe
+d3d12logic-x64.exe warp
+```
+
+The first selects Kosmodrom through system D3D12. The second selects
+WARP. Use `d3d12logic.exe` for native ARM64. The test compiles shader
+model 5.0 shaders with the system D3DCompiler_47 DLL. The pixel shader
+reads the background and source colours from two aligned offsets in an
+upload buffer through a root CBV at b0. The test requires
+RGBA8_UINT and compares the 16 operations, partial channel masks,
+ordinary writes, a second XOR and an untouched control against CPU
+results. It also checks RGBA8_UNORM and BGRA8_UNORM. For each of those
+formats the test expects either correct pixels when advertised or
+E_INVALIDARG on the first logic pipeline when unsupported.

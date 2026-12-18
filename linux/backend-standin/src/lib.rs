@@ -82,6 +82,8 @@ pub struct StandIn {
     /// Whether ranges can be put in the zero state, as AMD's can. On by default.
     pub zero_pages: bool,
     pub preserved: Vec<(MemoryId, MemoryId, u64)>,
+    /// Fail a copy before its destination is safe to publish.
+    pub fail_next_preserve: bool,
     /// Set to say that video memory nothing has written reads as zero.
     pub new_memory_is_zero: bool,
     pub copies: Vec<StagingCopy>,
@@ -94,6 +96,8 @@ pub struct StandIn {
     pub memory_starts: HashMap<MemoryId, Vec<u8>>,
     /// Set to make every export fail.
     pub refuse_exports: bool,
+    /// Memory whose exports fail, as a card's may for some memory and not the rest.
+    pub refused_exports: HashSet<MemoryId>,
     /// What [`Backend::describe_allocation`] says of `cpu_in_video` for every allocation.
     pub cpu_in_video: bool,
     /// Memory adopted from host pages: its size, and the file's ranges when it came with its file.
@@ -122,6 +126,9 @@ pub struct StandIn {
     /// Copies into a viewer's slots finish at once, even with `slow_copies`.
     pub quick_slot_copies: bool,
     pub copy_done: bool,
+    /// Memory released while a copy the test let end with `copy_done` was still unseen by the
+    /// core: memory a real copy engine might still be writing.
+    pub freed_during_copy: usize,
     /// Takes copies before their frame is done, as a card that holds the copy until then does.
     pub copies_after_work: bool,
     /// The fences each copy taken that way was held behind.
@@ -151,6 +158,12 @@ pub struct StandIn {
     pub context_commands: bool,
     /// Spaces whose work the pretend driver saw fault, handed to the core one at a time.
     pub faults: std::collections::VecDeque<SpaceId>,
+    /// How many times video memory release and restore were asked while paused, the last RAM budget
+    /// passed in, and how many bytes a release reports having moved off the card.
+    pub release_calls: u32,
+    pub restore_calls: u32,
+    pub last_ram_budget: Option<u64>,
+    pub release_bytes: u64,
     /// A monitored fence's GPU address each submission asks the host about, and what the last
     /// answer was.
     pub ask_monitored: Option<u64>,
@@ -223,6 +236,7 @@ impl StandIn {
             protections_differ: false,
             zero_pages: true,
             preserved: Vec::new(),
+            fail_next_preserve: false,
             new_memory_is_zero: false,
             copies: Vec::new(),
             slot_copies: Vec::new(),
@@ -230,6 +244,7 @@ impl StandIn {
             slot_copy_status: Status::SUCCESS,
             memory_starts: HashMap::new(),
             refuse_exports: false,
+            refused_exports: HashSet::new(),
             cpu_in_video: false,
             adopted: Vec::new(),
             adopted_for_every_space: Vec::new(),
@@ -243,6 +258,7 @@ impl StandIn {
             slow_copies: false,
             quick_slot_copies: false,
             copy_done: false,
+            freed_during_copy: 0,
             copies_after_work: false,
             copied_after: Vec::new(),
             work_per_submission: 1,
@@ -259,6 +275,10 @@ impl StandIn {
             slots_in_guest_pages: false,
             context_commands: false,
             faults: std::collections::VecDeque::new(),
+            release_calls: 0,
+            restore_calls: 0,
+            last_ram_budget: None,
+            release_bytes: 0,
             ask_monitored: None,
             runs_sent: 0,
             runs_ended: None,
@@ -475,6 +495,17 @@ impl Backend for StandIn {
 
     fn release_memory(&mut self, memory: MemoryId) {
         assert!(self.live_memory.remove(&memory), "{memory:?} was freed twice or never made");
+        self.freed_during_copy += usize::from(self.copy_done);
+    }
+
+    fn release_video_memory(&mut self, host_ram_budget: u64) -> u64 {
+        self.release_calls += 1;
+        self.last_ram_budget = Some(host_ram_budget);
+        self.release_bytes.min(host_ram_budget)
+    }
+
+    fn restore_video_memory(&mut self) {
+        self.restore_calls += 1;
     }
 
     fn new_video_memory_is_zero(&self) -> bool {
@@ -493,6 +524,9 @@ impl Backend for StandIn {
         to: MemoryId,
         size: u64,
     ) -> Result<(), BackendError> {
+        if std::mem::take(&mut self.fail_next_preserve) {
+            return Err(BackendError::new("the copy did not finish"));
+        }
         self.preserved.push((from, to, size));
         Ok(())
     }
@@ -802,8 +836,8 @@ impl Backend for StandIn {
         self.ring_tiling
     }
 
-    fn export_memory(&mut self, _memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
-        if self.refuse_exports {
+    fn export_memory(&mut self, memory: MemoryId, _size: u64) -> Result<OwnedFd, BackendError> {
+        if self.refuse_exports || self.refused_exports.contains(&memory) {
             return Err(BackendError::new("the stand-in was told to refuse"));
         }
         let file = File::open(EXPORTED_FILE).map_err(|error| BackendError::new(error.to_string()))?;

@@ -151,6 +151,14 @@ typedef struct umd12_command_recorder {
 	UMD12_COMMAND_POOL *pool;
 } UMD12_COMMAND_RECORDER;
 
+#define UMD12_OWN_SLOTS	3	// own lists in flight under RUXNUMD_ASYNC_SUBMIT=1, one otherwise
+
+struct umd12_overlay_slot {
+	ID3D12Resource *upload;
+	UINT capacity;
+	UINT64 submitted;
+};
+
 typedef struct umd12_command_queue {
 	ID3D12CommandQueue *inner;
 	ID3D12Fence *internal_fence;
@@ -162,6 +170,7 @@ typedef struct umd12_command_queue {
 	D3D12_COMMAND_LIST_TYPE type;
 	struct tile_commands *tiles;
 	struct umd12_async *async;	// NULL: drained after every submit (umd12_async.c)
+	struct umd12_overlay_slot overlay[UMD12_OWN_SLOTS];
 } UMD12_COMMAND_QUEUE;
 
 typedef struct umd12_fence {
@@ -213,12 +222,25 @@ enum umd12_stat {
 };
 extern BOOL umd12_stats_on;
 extern BOOL umd12_profile_on; // Application counters without diagnostic pixel readbacks.
+extern BOOL umd12_timeline_on;
+void umd12_time_placement(LONG64 start, LONG64 end);
+
+static inline LONG64 umd12_now(void)
+{
+	LARGE_INTEGER qpc;
+
+	QueryPerformanceCounter(&qpc);
+	return qpc.QuadPart;
+}
 extern volatile LONG umd12_stat_counts[UMD12_STATS];
 void umd12_stats_init(void);
 void umd12_stat_most(enum umd12_stat s, UINT value);
 void umd12_first(enum umd12_stat s, const char *what, ULONG64 a, ULONG64 b);
 // Returns whether this present's line was written; *frame its number.
 BOOL umd12_stats_frame(LONG *frame);
+// A time between two events, counted by bucket in the frame line (umd12_stats.c).
+enum umd12_gap { UMD12_GAP_PRESENTS, UMD12_GAP_MARK_DONE, UMD12_GAP_SIGNALS, UMD12_GAP_SIGNAL_CALL, UMD12_GAP_INNER_DONE, UMD12_GAPS };
+void umd12_stats_gap(enum umd12_gap kind, UINT us);
 // umd12_probe.c: the presented resource and five of its texels, every 60th
 // present (RUXNUMD_FRAME_STATS=1), copied by a command list of the
 // driver's own, which the frame trace's readback uses too.
@@ -230,7 +252,6 @@ BOOL umd12_own_list_run(struct umd12_command_queue *q);
 BOOL umd12_own_list_run_marked(struct umd12_command_queue *q);
 UINT umd12_own_list_slot(void);
 void umd12_own_list_forget_queue(struct umd12_command_queue *q);
-#define UMD12_OWN_SLOTS	3	// own lists in flight under RUXNUMD_ASYNC_SUBMIT=1, one otherwise
 
 static inline void umd12_count(enum umd12_stat s, UINT n)
 {
@@ -273,6 +294,7 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter12(D3D12DDIARG_OPENADAPTER *ar
 HRESULT umd12_inner_create_device(UMD12_DEVICE *dev);
 HRESULT umd12_inner_serialize_rootsig(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc, ID3DBlob **blob);
 BOOL umd12_inner_hdr10(void);
+BOOL umd12_inner_logic_op(void);
 BOOL umd12_inner_timestamps(void);
 BOOL umd12_inner_surface_next(UINT width, UINT height);
 BOOL umd12_inner_surface_import_next(ULONG64 token, UINT width, UINT height);

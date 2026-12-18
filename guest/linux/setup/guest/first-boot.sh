@@ -10,6 +10,7 @@ install_packages() {
     apt-get update
     # shellcheck disable=SC2046  # one package a word
     apt-get install -y "linux-headers-$(uname -r)" $(grep -v '^#' "$here/files/packages.txt")
+    install_display_helper "$(uname -r)"
     # With recommends, GNOME pulls in much that nothing here needs.
     # shellcheck disable=SC2046
     apt-get install -y --no-install-recommends $(grep -v '^#' "$here/files/packages-no-recommends.txt")
@@ -19,6 +20,7 @@ install_packages() {
 install_rules() {
     install -m 644 "$here/files/70-nvfwd.rules" "$1"
     printf 'SUBSYSTEM=="virtio-ports", ATTR{name}=="nvfwd.input", OWNER="%s", MODE="0600"\n' "$desk_user" >> "$1"
+    printf 'SUBSYSTEM=="virtio-ports", ATTR{name}=="com.ruxn.guesthouse.clipboard", OWNER="%s", MODE="0600"\n' "$desk_user" >> "$1"
 }
 
 install_settings() {
