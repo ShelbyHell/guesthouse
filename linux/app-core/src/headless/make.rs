@@ -68,7 +68,7 @@ fn disc_offered(context: &Context, path: &str, wanted: Option<&str>, out: &mut d
         Kind::Windows => format!("{}: {}.", found.title, kind_text(kind)),
         Kind::Linux => format!("{}: {} {}", found.title, kind_text(kind), ubuntu_note(context)),
         Kind::Plain if found.legacy_windows.is_some() => {
-            format!("{}: {}. {LEGACY_WINDOWS_NOTE} {NO_GPU}", found.title, kind_text(kind))
+            format!("{}: {}. {LEGACY_WINDOWS_NOTE}", found.title, kind_text(kind))
         }
         Kind::Plain => {
             format!("{}: {}. You install it by hand. {NO_GPU} {reason}", found.title, kind_text(kind))

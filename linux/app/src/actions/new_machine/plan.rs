@@ -202,7 +202,7 @@ pub fn describe(context: &Context, iso: &Iso, reason: &str, card: Option<&CardCh
     if iso.legacy_windows.is_some() {
         return Described {
             title: iso.title.clone(),
-            text: format!("{LEGACY_WINDOWS_NOTE} {NO_GPU}"),
+            text: LEGACY_WINDOWS_NOTE.to_owned(),
             ..Described::default()
         };
     }

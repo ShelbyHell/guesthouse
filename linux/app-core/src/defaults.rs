@@ -23,7 +23,12 @@ const PLAIN_WINDOWS_SIZES: Sizes = Sizes { cores: 4, ram: 4, disk: 64 };
 const XP_SIZES: Sizes = Sizes { cores: 1, ram: 1, disk: 16 };
 const SEVEN_SIZES: Sizes = Sizes { cores: 2, ram: 2, disk: 40 };
 
-pub const LEGACY_WINDOWS_NOTE: &str = "You install it by hand from its disc. Uses BIOS and compatible IDE and USB devices. Guesthouse Tools are not installed.";
+pub const LEGACY_WINDOWS_NOTE: &str = concat!(
+    "Install by hand from the disc in a plain BIOS PC with IDE disks and compatible USB. ",
+    "No UEFI, Secure Boot, TPM, NVMe or GPU acceleration. ",
+    "Guesthouse Tools and agent features such as file transfer are unavailable. ",
+    "Device setup is tested, but complete XP and Windows 7 installations have not been verified.",
+);
 
 pub fn sizes_for(kind: Kind) -> Sizes {
     match kind {
